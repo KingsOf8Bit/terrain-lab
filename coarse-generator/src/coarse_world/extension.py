@@ -5,6 +5,8 @@ from dataclasses import replace
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
+from .boundaries import REPAIR
+from .margins import HEAT_FIELDS
 from .shortening import TRACKED
 
 BREAK_STRAIN = np.log(2.0)
@@ -81,6 +83,14 @@ def fill_openings(grid, old, new, forcing, gap):
                      uplift_m=old.uplift_m / stretch,
                      extension=old.extension + np.log1p(demand),
                      **{k:getattr(old,k)/stretch for k in tracked})
+
+    if hasattr(old, "rift_heat"):
+        # Old area carries its cooled fraction. New area exposes hot mantle.
+        # Use the same donor weights for stretched samples as for thickness.
+        eligible = old.birth_source != REPAIR
+        donors = replace(donors, rift_heat=(old.rift_heat + demand*eligible)/stretch,
+                         margin_heat=old.margin_heat/stretch, expressed_heat=old.expressed_heat/stretch)
+        tracked += HEAT_FIELDS
 
     # New sample IDs represent stretched existing rock. Its age and material
     # label come from the previous local parcel, not a new ridge birth.

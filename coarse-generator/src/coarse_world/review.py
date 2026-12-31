@@ -1,13 +1,13 @@
 """Generate a long-horizon world and render its final checkpoint."""
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
-from . import epochs, tectonics
+from . import epochs, margins, tectonics
 from .export import write_fields, write_metadata
 from .grid import Grid
 from .horizon import ledger, write_rows
@@ -54,11 +54,18 @@ def run(args):
                      mobile_axis=args.axis, evolving_supply=args.supply, tapered_rift=args.taper,
                      variable_capacity=args.capacity, varied_shapes=args.shapes)
     state, drive = tectonics.initialize(grid, args.seed, cfg, processes=opts, clustered=args.cluster)
+    if args.margins:
+        state = tectonics.with_margins(state)
+        drive = replace(drive, passive_only=args.passive_only)
     snapshots = sorted(t for t in {0, 1, 4, 8, 12, 24, 96, args.steps} if t <= args.steps)
     hist = dict(settings=asdict(cfg), options=asdict(opts), args=vars(args), datum=level,
                 events=[], pitch=grid.cell_blocks, turn=24, dt=1, snapshots=snapshots)
+    if args.margins:
+        hist["margin_model"] = dict(amplitude_m=margins.AMPLITUDE_M, cooling=margins.COOLING_TIME,
+                                     reach_cells=margins.REACH, min_heat=margins.MIN_HEAT,
+                                     response_time=margins.RESPONSE_TIME)
     (folder/"config.json").write_text(json.dumps(hist, indent=2, default=str))
-    write_metadata(folder, grid, args.seed, level, steps=args.steps)
+    write_metadata(folder, grid, args.seed, level, steps=args.steps, margins=args.margins)
     rows = []
     initial = state.original_m.sum()
     deleted = 0.
@@ -81,6 +88,8 @@ def run(args):
             if t:
                 layers.update({k:tr[k] for k in ("thickening_m", "boundary_type", "breakup",
                                                   "stretched", "repair", "collision_load_m")})
+            if args.margins:
+                layers["margin_support_m"] = state.margin_support()
             file = folder/f"t{t}.npz"
             write_fields(file, e, level, **layers)
             with np.load(file) as data:
@@ -109,9 +118,15 @@ def main():
     parser.add_argument("--offset", type=float, default=.65)
     for flag in ("axis", "supply", "capacity", "shapes", "cluster", "taper"):
         parser.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--margins", action="store_true",
+                        help="enable experimental cooling of stretched continental margins")
+    parser.add_argument("--passive-only", action="store_true",
+                        help="limit the margin response to undisturbed plate interiors")
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
+    if args.passive_only and not args.margins:
+        parser.error("--passive-only requires --margins")
     if args.steps < 0 or args.seed < 0:
         parser.error("seed and steps must be nonnegative")
     if not (0 < args.rate <= 1 and np.isfinite(args.drag) and args.drag >= 0):

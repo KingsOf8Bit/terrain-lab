@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from . import epochs
+from . import epochs, margins
 from .arcs import OceanArcs, arc_forcing, resolve_pairs
 from .boundaries import BREAKUP, REPAIR, SPREADING, STRETCHED, boundary_types, contacts
 from .continents import ACTIVE, CORE, INHERITED, assemblies, inheritance
@@ -65,6 +65,29 @@ class LayeredWorld(World):
     buried_original_m: np.ndarray
 
 
+@dataclass(frozen=True, kw_only=True)
+class MarginWorld(LayeredWorld):
+    rift_heat: np.ndarray      # recent fractional thinning, including failed rifts
+    margin_heat: np.ndarray    # portion confirmed by actual breakup
+    expressed_heat: np.ndarray  # delayed surface response
+    last_rupture: np.ndarray   # diagnostic, 0 if none, -1 for mixed inheritance
+
+    def margin_support(self):
+        return _triangular_mean(margins.AMPLITUDE_M * self.expressed_heat, 1)
+
+    def elevation(self):
+        return super().elevation() + self.margin_support()
+
+
+def with_margins(world):
+    """Opt in before the first step. Old checkpoints lack the cooling history."""
+    if world.step != 0:
+        raise ValueError("margin response needs a full history from step zero")
+    empty = np.zeros_like(world.thickness_m)
+    return MarginWorld(**vars(layered(world)), rift_heat=empty, margin_heat=empty.copy(),
+                       expressed_heat=empty.copy(), last_rupture=np.zeros(empty.shape, dtype=np.int32))
+
+
 def layered(world):
     if isinstance(world, LayeredWorld):
         return world
@@ -90,6 +113,7 @@ class Forcing:
 
     processes: Processes = Processes()
     ridge_quadrature: np.ndarray | None = None
+    passive_only: bool = False
 
     @property
     def physical_velocity(self):
@@ -295,6 +319,10 @@ def advance(grid: Grid, old: World, forcing: Forcing, trace=None):
     if isinstance(new, LayeredWorld):
         for field in TRACKED:
             getattr(new, field).fill(0)
+    if isinstance(new, MarginWorld):
+        for field in margins.HEAT_FIELDS:
+            getattr(new, field).fill(0)
+        new.last_rupture.fill(0)
     new.rift_damage.fill(0)
     closing, opening, contact = contacts(
         grid, old, forcing, dst, lost, gap, best, count)
@@ -335,6 +363,10 @@ def advance(grid: Grid, old: World, forcing: Forcing, trace=None):
     if isinstance(new, LayeredWorld):
         for field in TRACKED:
             getattr(new, field)[targets] = getattr(old, field)[survivors]
+    if isinstance(new, MarginWorld):
+        for field in (*margins.HEAT_FIELDS, "last_rupture"):
+            getattr(new, field)[targets] = getattr(old, field)[survivors]
+        new.last_rupture[split & (new.margin_heat > 0)] = -1
     repair_volume = float(new.thickness_m[repair].sum())
 
     # Only a second continental arrival can displace a continental parcel.
@@ -351,6 +383,13 @@ def advance(grid: Grid, old: World, forcing: Forcing, trace=None):
                  if merged.any() else np.zeros_like(load))
     retained = float(added.sum())
     sub, arc = apply_subduction(grid, old, new, lost, closing, contact, forcing, arrivals, trace, sweep)
+
+    if isinstance(new, MarginWorld):
+        fraction = 1.
+        if forcing.passive_only:
+            quiet = margins.undisturbed(new, opening, load)
+            fraction = _triangular_mean(quiet.astype(float), 1)
+        margins.finish_step(new, breakup, added, forcing.dt, fraction)
 
     if trace is not None:
         # Indexed by source, so a three-way conflict records both losses.

@@ -1,0 +1,8 @@
+{
+  "baseline": "../runs/m13/traction",
+  "seeds": [61,137,2026,1103],
+  "steps": 192, "nx": 512, "nz": 512,
+  "comparison": "All four, no replacements. Traction unchanged. Same fixed M13 datum, physical fields and motion. Compare raw signed profiles, shelf continuity/depth, transition to 2 km, and change with time since rupture. Include weak or absent responses.",
+  "guardrails": "Marine connectivity and dry change, offshore gaps, interior, ridges, trenches, straight edges, unchanged state and budget.",
+  "fixture": {"nx":384,"nz":48,"seed":42,"datum":0,"steps":72,"failed_steps":2}
+}
