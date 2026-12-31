@@ -60,6 +60,11 @@ def run(args):
     snapshots = sorted(t for t in {0, 1, 4, 8, 12, 24, 96, args.steps} if t <= args.steps)
     hist = dict(settings=asdict(cfg), options=asdict(opts), args=vars(args), datum=level,
                 events=[], pitch=grid.cell_blocks, turn=24, dt=1, snapshots=snapshots)
+    massifs = None
+    if args.massifs:
+        from .massifs import Massifs, Parameters
+        massifs = Massifs(grid, args.seed, Parameters(strength=args.massifs))
+        hist["massif_model"] = asdict(massifs.p)
     surface = None
     if args.surface or args.drainage:
         from . import drainage, fluvial
@@ -68,8 +73,10 @@ def run(args):
             params = fluvial.Parameters.suspended() if args.suspended else fluvial.Parameters()
             if args.creep:
                 params = replace(params, diffusivity=54_000.)
-            params = replace(params, area_settling=args.area_settling)
-            surface = fluvial.History(grid, level, state.elevation(), params)
+            params = replace(params, area_settling=args.area_settling,
+                             facets=args.facets, channel_cells=args.channel_cells,
+                             valley_width=args.valley_width)
+            surface = fluvial.History(grid, level, state.elevation(), params, massifs=massifs)
             hist["surface_model"] = asdict(surface.p)
     if args.margins:
         hist["margin_model"] = dict(amplitude_m=margins.AMPLITUDE_M, cooling=margins.COOLING_TIME,
@@ -101,6 +108,12 @@ def run(args):
         if t in snapshots:
             e = surface.height if surface else state.elevation()
             layers = {k:v for k,v in vars(state).items() if k != "step"}
+            if massifs:
+                rock = state.elevation()
+                layers["reference_m"] = rock
+                layers["massif_m"] = massifs.relief(state, rock, level)
+                if not surface:
+                    e = rock + layers["massif_m"]
             if surface:
                 layers.update(surface.fields())
                 if surface.rows:
@@ -108,7 +121,8 @@ def run(args):
             if args.drainage:
                 before = perf_counter()
                 seeds = drainage.ocean_seed(surface.base if surface else e, level)
-                layers.update(drainage.route(e, level, seeds))
+                layers.update(drainage.route(e, level, seeds, facets=args.facets,
+                                             channel_cells=args.channel_cells))
                 if surface and t:
                     layers.update(surface.interval_fields())
                 diagnostic_s += perf_counter()-before
@@ -146,6 +160,14 @@ def main():
     parser.add_argument("--offset", type=float, default=.65)
     for flag in ("axis", "supply", "capacity", "shapes", "cluster", "taper"):
         parser.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--facets", action="store_true",
+                        help="share water and sediment between adjacent downhill directions")
+    parser.add_argument("--channel-cells", type=int, default=0,
+                        help="confine facet flow above this drainage area in cells (0 disables)")
+    parser.add_argument("--valley-width", action="store_true",
+                        help="spread stream power over a cell-scale valley footprint")
+    parser.add_argument("--massifs", nargs="?", type=float, default=0., const=1., metavar="FRACTION",
+                        help="redistribute highland shortening support (0 to 1, flag alone uses 1)")
     parser.add_argument("--margins", action="store_true",
                         help="enable experimental cooling of stretched continental margins")
     parser.add_argument("--drainage", action="store_true",
@@ -165,8 +187,16 @@ def main():
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
+    if not 0 <= args.massifs <= 1:
+        parser.error("--massifs accepts a fraction in [0, 1]")
+    if args.valley_width and not args.surface:
+        parser.error("--valley-width requires --surface")
     if (args.creep or args.suspended or args.area_settling) and not args.surface:
         parser.error("--creep, --suspended and --area-settling require --surface")
+    if args.channel_cells and (not args.facets or args.channel_cells < 2):
+        parser.error("--channel-cells requires --facets and a value of at least 2")
+    if args.facets and not (args.surface or args.drainage):
+        parser.error("--facets requires --surface or --drainage")
     if args.surface_substeps < 1:
         parser.error("surface substeps must be positive")
     if args.passive_only and not args.margins:

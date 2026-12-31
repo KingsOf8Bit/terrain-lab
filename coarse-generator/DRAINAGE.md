@@ -1,7 +1,7 @@
-# M16 • wrapped drainage and surface evolution
+# M16 and M17 • wrapped drainage and surface evolution
 
 M13 traction stays the review default. M14 margins and all surface processes
-are optional. See [M16 map review](../runs/m16/decision.md) and the [M15 comparison](../runs/m15/decision.md). Commands run from
+are optional. See [M17 trials](#m17-experimental-treatments), [map review](../runs/m17/decision.md), [M16 map review](../runs/m16/decision.md) and the [M15 comparison](../runs/m15/decision.md). Commands run from
 `coarse-generator/` with the locked environment and fresh output paths.
 
 ```bash
@@ -150,3 +150,87 @@ broad-water source region. Width uses twice clearance minus one cell.
 The two optima can follow different routes. Grooves flag nonmarine cells
 in axial runs of at least six with >30 m more net lowering than both
 transverse neighbors. They can include real channels.
+
+## M17 experimental treatments
+
+[Map commands](../docs/rendering-maps.md) · [comparison plan](tests/belts_plan.md)
+· [paired replay](tests/belts_run.sh)
+
+The original M16 solution remains available with all four treatments off.
+None changes the plate model. The diagnostic solver and the internal
+surface solver take the same routing settings.
+
+* `--facets` keeps M16's steepest receiver, flats, pit partition and
+  equilibrium lake solver. On dry slopes it compares the two triangles
+  beside that receiver. For downhill drops per unit length u and v along
+  rays 45° apart, the corresponding gradient components in that basis
+  are proportional to u − cv and v − cu, where c = cos(45°). Use the
+  steeper eligible neighbour, clip the second component at zero and
+  normalize the nonnegative components into shares. The second share
+  never exceeds half, including when the first head rises behind a sill.
+  Unit-ray direction is exact on an interior plane. Unequal link lengths
+  still bias the displacement of a parcel per hop.
+* No secondary edge leaves a flat, lake or loss cell. It must descend in
+  effective head to the same pool catchment. Direct ocean drains share
+  catchment −1. This permits fractional delivery to several mouths while
+  keeping each inland pool's supply fixed for the given bed. Both edges
+  participate in the acyclicity check. `--channel-cells N` reduces sharing
+  linearly from full at N/5 cells to zero at N, using the accumulation
+  computed in upstream order. N defaults to zero, disabling confinement.
+  At this pitch the trial N=50 represents about 340 km² of contributing
+  area under uniform runoff, before losses. This is a model choice.
+* Read `receiver` and `outlet` as the primary path when sharing is enabled.
+  `secondary` takes `secondary_share` of outgoing flow and mobile load.
+  A zero share duplicates the primary index. `runoff` includes both paths.
+  In downstream-first order the implicit lowering solves
+  E = a max(0, drop₁−E) + b max(0, drop₂−E), using the same fractions,
+  link lengths and water heads. A branch with no remaining fall drops
+  out of that solve. Sediment uses the interval's initial water graph,
+  with the weighted slope for settling and both upstream constraints on
+  storage. Routing is rebuilt at the next pass.
+* `--valley-width` treats each elevation as a cell mean. Before incision,
+  exchange the square-root discharge factor over the wrapped 3×3 product
+  of [1,2,1]/4 weights. Opposing transfers conserve its sum. Reject pairs
+  touching marine water, resolved lakes, loss cells or crossing a pool
+  divide. Neighbouring direct marine slopes may influence one another.
+  This represents unresolved lateral channel migration at a chosen scale
+  of 0.71 cells per axis. Each cell applies its own rock resistance and
+  slope and sends its own erosion into the drainage graph. Water, bed
+  heights and sediment stock receive no such smoothing.
+
+### Highland support
+
+`--massifs [fraction]` uses a separate seed stream for a wrapped material
+field with Gaussian scale 7.2 km. Each column samples its birth site
+encoded in `crust_id`. This property moves with surviving rock. New
+columns use the local birth site. Reblend contacts over one cell at each
+rebuild. The bounded field F controls the expression of recorded
+shortening and has no direct additive height contribution.
+
+Adjacent high continental columns exchange a fraction of their support
+using a symmetric 20 km Gaussian G. Each pair contributes
+950 m × fraction × Gᵢⱼ wᵢ wⱼ (Fᵢ−Fⱼ), equal and opposite. Each weight is
+the smaller of recorded uplift and height above a 600 m toe relative to
+datum, divided by 1,900 m, clipped to [0,1]. Since |F| ≤ 1, the donor
+cannot lose more than either allowance. This conserves summed support
+and keeps bare marine geometry fixed. The field is synthetic and its
+contrast is uncalibrated. The optional fraction ranges from zero to one.
+
+On these runs `reference_m` stores the original rock and `massif_m` the
+signed redistribution. Coupled `tectonic_m` is their sum before persistent
+incision and cover. The new support is rebuilt before routing each
+tectonic step. Cut and stock still travel on surviving material IDs.
+Their effects on the coasts remain possible. Without surface evolution
+the adjusted rock itself is saved as `elevation_m`.
+
+### M17 review outcome
+
+Across seeds 2026 and 1103, finite width alone reduced the axial groove
+screen from 1,317 / 1,477 to 435 / 591 cells. Confined sharing alone
+increased it to 1,405 / 1,599. With both and full support redistribution
+the counts were 345 / 559, but the longest continuous major reaches fell
+from 78 / 94 to 59 / 63. The sampled along-belt profiles kept five and
+four prominent crests after 4×4 averaging, up from one each. Half-strength
+support kept three each with fewer new upland lake cells. Outlet shifts,
+thick sediment accumulations and transient closures remain concerns.
+Keep the baseline unchanged pending map review.

@@ -269,24 +269,80 @@ def _lakes(h, sea, datum, r, loss, rank):
     return fields
 
 
-def batches(receiver):
+def _facets(flow, datum, r, fields):
+    """Resolve a downhill vector on the two triangles beside the D8 ray.
+
+    Keep lake supply, spill paths and level routing intact. Within one
+    pool catchment, a strictly lower head cannot return to the source.
+    Direct marine slopes share owner -1 and may feed different mouths.
+    """
+    depth, basin = fields["lake_depth_m"], fields["basin"]
+    h = flow.ravel()
+    head = h + depth
+    i = np.flatnonzero((depth == 0) & (fields["loss"] == 0) & (h > head[r]))
+    nz, nx = flow.shape
+    z, x = divmod(i, nx)
+    rz, rx = divmod(r[i], nx)
+    dz, dx = (rz-z+1) % nz-1, (rx-x+1) % nx-1
+    diagonal = (dx*dz != 0)
+    primary = (h[i]-head[r[i]]) / np.where(diagonal, np.sqrt(2.), 1.)
+    alt = r.copy()
+    best = np.zeros(i.size)
+    # Rotate one eighth turn to either side, keeping integer offsets.
+    for side in (-1, 1):
+        az = np.sign(dz+side*dx)
+        ax = np.sign(dx-side*dz)
+        j = (z+az) % nz * nx + (x+ax) % nx
+        slope = (h[i]-head[j]) / np.where(diagonal, 1., np.sqrt(2.))
+        ok = (basin[j] == basin[i]) & (diagonal | (h[i] > datum) | (h[j] > datum))
+        take = ok & (slope > best)
+        best[take] = slope[take]
+        alt[i[take]] = j[take]
+
+    # Project the gradient on the two unit rays (dot product cos 45).
+    # A negative second component means the steepest descent is on the
+    # edge. Keep the primary dominant even if a lake raises its head.
+    c = np.sqrt(.5)
+    b = best-c*primary
+    share = np.zeros_like(h)
+    take = b > 1e-12 * primary
+    share[i[take]] = np.minimum(.5, b[take]/((1-c)*(primary[take]+best[take])))
+    alt[i[~take]] = r[i[~take]]
+    return alt, share
+
+
+def scatter(values, flux, i, r, alt, share):
+    """Conservative transport of either water or sediment."""
+    if alt is not None:
+        part = share[i]*flux
+        np.add.at(values, alt[i], part)
+        flux = flux-part
+    np.add.at(values, r[i], flux)
+
+
+def batches(receiver, secondary=None):
     """Upstream to downstream nonterminal batches for scatter/gather solves."""
     r = receiver.ravel()
     live = np.flatnonzero(r != np.arange(r.size))
     count = np.bincount(r[live], minlength=r.size)
+    if secondary is not None:
+        alt = secondary.ravel()
+        count += np.bincount(alt[live], minlength=r.size)
     layer = live[count[live] == 0]
     remaining = live.size
     while layer.size:
         yield layer
         remaining -= layer.size
         j = r[layer]
+        if secondary is not None:
+            j = np.concatenate((j, alt[layer]))
         np.subtract.at(count, j, 1)
         layer = np.unique(j[(count[j] == 0) & (r[j] != j)])
     if remaining:
         raise RuntimeError("cycle in drainage")
 
 
-def route(height, datum, seeds, loss=LOSS, *, origin=None):
+def route(height, datum, seeds, loss=LOSS, *, origin=None, facets=False, channel_cells=0):
     """Use a physical reference for residual ties, including level floors.
 
     The review runner has one designated seed. Callers with symmetric
@@ -297,6 +353,8 @@ def route(height, datum, seeds, loss=LOSS, *, origin=None):
     if (h.ndim != 2 or h.shape != seeds.shape or not np.isfinite(h).all()
             or not np.isfinite(datum) or not np.isfinite(loss) or loss <= 0):
         raise ValueError("expected finite terrain, datum, matching marine seeds and positive loss")
+    if channel_cells and (not facets or channel_cells < 2):
+        raise ValueError("channel confinement needs facets and at least two cells")
     sea = connected(h, datum, seeds)
     flow = np.where(sea, datum, h)
     if origin is None:
@@ -306,14 +364,27 @@ def route(height, datum, seeds, loss=LOSS, *, origin=None):
     r = _downhill(flow, sea, datum, rank)
     fields = _lakes(flow, sea, datum, r, loss, rank)
     q = (~sea).ravel().astype(float)
-    for i in batches(r):
-        np.add.at(q, r[i], q[i]-fields["loss"][i])
+    alt = share = None
+    if facets:
+        alt, share = _facets(flow, datum, r, fields)
+        fields.update(secondary=alt, secondary_share=share)
+    for i in batches(r, alt):
+        if channel_cells:
+            # Converging flow transitions from hillslope dispersion to a
+            # confined channel. Upstream discharge is final in this layer.
+            share[i] *= np.clip((channel_cells-q[i])/(.8*channel_cells), 0, 1)
+        scatter(q, q[i]-fields["loss"][i], i, r, alt, share)
+    if channel_cells:
+        np.copyto(alt, r, where=share == 0)
     ends = fields["loss"] > 0
     if not np.allclose(q[ends]-fields["loss"][ends], fields["overflow"][ends],
                        rtol=0, atol=1e-6):
         raise RuntimeError("pool release disagrees with routed discharge")
     if not np.isclose(q[sea.ravel()].sum()+fields["loss"].sum(), (~sea).sum(), atol=1e-6, rtol=0):
         raise RuntimeError("runoff imbalance")
+    if facets:
+        # Remove summation round-off at exact equilibrium lake sinks.
+        q[ends] = fields["loss"][ends] + fields["overflow"][ends]
     fields.update(receiver=r, outlet=_roots(r), runoff=q, marine=sea, seeds=seeds)
     return {k: a.reshape(h.shape) for k, a in fields.items()}
 
@@ -321,6 +392,8 @@ def route(height, datum, seeds, loss=LOSS, *, origin=None):
 def main():
     parser = argparse.ArgumentParser(description="Route a frozen review checkpoint")
     parser.add_argument("run", type=Path)
+    parser.add_argument("--facets", action="store_true")
+    parser.add_argument("--channel-cells", type=int, default=0)
     parser.add_argument("--step", type=int)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -332,7 +405,8 @@ def main():
         base = data["tectonic_m"] if "tectonic_m" in data else h
         h.flags.writeable = False
         start = perf_counter()
-        fields = route(h, datum, ocean_seed(base, datum))
+        fields = route(h, datum, ocean_seed(base, datum), facets=args.facets,
+                       channel_cells=args.channel_cells)
         elapsed = perf_counter()-start
         np.testing.assert_array_equal(data["elevation_m"], h)
     with args.out.open("xb") as out:

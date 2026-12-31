@@ -5,7 +5,7 @@ from time import perf_counter
 import numpy as np
 
 from .continents import CORE, INHERITED
-from .drainage import LOSS, batches, connected, ocean_seed, route
+from .drainage import LOSS, batches, connected, ocean_seed, route, scatter
 
 
 @dataclass(frozen=True)
@@ -25,22 +25,63 @@ class Parameters:
     concentration: bool = False
     diffusivity: float = 0.  # square metres per model time
     area_settling: bool = False
+    facets: bool = False
+    channel_cells: int = 0
+    valley_width: bool = False
 
     @classmethod
     def suspended(cls):
         return cls(concentration=True, mouth_trap=.2, plume_steps=12)
 
 
-def _incise(h, water, r, order, q, distance, k, dt):
+def _valley_forcing(power, drainage):
+    """Approximate a moving channel's work on cell-mean heights.
+
+    Exchange the stream power factor sqrt(Q) over one binomial footprint
+    (sigma 0.71 cells). Reject transfers into water or across lake divides.
+    Water and sediment themselves always use the unfiltered graph.
+    """
+    basin = drainage["basin"]
+    active = (~drainage["marine"] & (drainage["lake_depth_m"] == 0)
+              & (drainage["loss"] == 0))
+    source = power.reshape(active.shape)
+    result = source.copy()
+    for dz, dx, weight in ((1, 0, 2), (0, 1, 2), (1, 1, 1), (1, -1, 1)):
+        offset = (dz, dx)
+        pair = (active & np.roll(active, offset, (0, 1))
+                & (basin == np.roll(basin, offset, (0, 1))))
+        flux = (source-np.roll(source, offset, (0, 1))) * (weight/16) * pair
+        result += np.roll(flux, (-dz, -dx), (0, 1))-flux
+    return result.ravel()
+
+
+def _incise(h, water, r, order, strength):
     # n=1 implicit stream power. At a fixed lake shore or marine outlet
     # the receiving head is water level, never the submarine bed.
     bed = h.copy()
-    strength = k * dt * np.sqrt(q) / distance
     for i in reversed(order):
         j = r[i]
         drop = np.maximum(0, h[i]-np.maximum(bed[j], water[j]))
         bed[i] -= drop * strength[i] / (1+strength[i])
     return bed
+
+
+def _incise_facets(h, water, order, r, alt, kdt, w1, w2):
+    """Solve E = a [drop1-E]+ + b [drop2-E]+, including dry branches."""
+    bed = h.copy()
+    strength = np.zeros_like(h)
+    for i in reversed(order):
+        j, l = r[i], alt[i]
+        u = h[i]-np.maximum(bed[j], water[j])
+        v = h[i]-np.maximum(bed[l], water[l])
+        a, b = kdt[i]*w1[i], kdt[i]*w2[i]
+        # If one head would be overtopped, that branch contributes zero.
+        both = (a*u+b*v)/(1+a+b)
+        a = np.where(u > both, a, 0.)
+        b = np.where(v > both, b, 0.)
+        strength[i] = a+b
+        bed[i] -= (a*u+b*v)/(1+a+b)
+    return bed, strength
 
 
 def _plume(flux, marine, steps):
@@ -93,7 +134,8 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     h = height.ravel().astype(float)
     d = {k: a.ravel() for k, a in drainage.items()}
     r, sea, depth = d["receiver"], d["marine"], d["lake_depth_m"]
-    order = list(batches(r))
+    alt, share = d.get("secondary"), d.get("secondary_share")
+    order = list(batches(r, alt))
     z, x = np.indices(grid.shape).reshape(2, -1)
     distance = np.where((z != z[r]) & (x != x[r]), np.sqrt(2.), 1.)
     factor = np.select([province == CORE, province == INHERITED],
@@ -102,7 +144,17 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     k[depth > 0] = 0
     water = np.where(sea, datum, np.where(depth > 0, h+depth, -np.inf))
     q = d["runoff"] - d["loss"]
-    bed = _incise(h, water, r, order, q, distance, k, dt)
+    power = np.sqrt(q)
+    if p.valley_width:
+        power = _valley_forcing(power, drainage)
+    kdt = k * dt * power
+    if alt is None:
+        strength = kdt / distance
+        bed = _incise(h, water, r, order, strength)
+    else:
+        second = np.where((z != z[alt]) & (x != x[alt]), np.sqrt(2.), 1.)
+        w1, w2 = (1-share)/distance, share/second
+        bed, strength = _incise_facets(h, water, order, r, alt, kdt, w1, w2)
     erosion = h-bed
     load = erosion.copy()
     deposit = np.zeros_like(h)
@@ -111,18 +163,22 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     # head after incision. A fixed graph cannot resolve a new upstream dam.
     drop = np.maximum(0, bed-np.maximum(bed[r], water[r]))
     slope = drop/(grid.cell_blocks * distance)
+    if alt is not None:
+        other = np.maximum(0, bed-np.maximum(bed[alt], water[alt]))
+        slope = (w1*drop+w2*other)/grid.cell_blocks
     fraction = p.settling_fraction / (1 + slope/p.settling_slope)
     fraction[(depth > 0) | (d["loss"] > 0)] = 0
     if p.concentration:
         # Deposition proportional to outgoing concentration times channel
         # width (~sqrt Q). Solve with local implicit stream power using the
         # downstream incision predictor. E = E0 + beta D, D = f (in + E).
-        strength = k * dt * np.sqrt(q) / distance
         beta = np.where(erosion > 0, strength/(1+strength), 0.)
         ratio = fraction / np.sqrt(np.maximum(q, 1.))
         fraction = ratio / (1 + ratio*(1-beta))
     room = np.full(h.size, np.inf)
     np.minimum.at(room, r, np.maximum(bed, water))
+    if alt is not None:
+        np.minimum.at(room, alt, np.maximum(bed, water))
     room = np.maximum(0, room-bed)
     if p.concentration:
         room /= 1-beta
@@ -171,7 +227,7 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
                 trap = settling/(settling+q[end])
             trapped[group] = np.minimum(capacity[group], trap*load[end])
             load[end] -= trapped[group]
-        np.add.at(load, r[i], load[i])
+        scatter(load, load[i], i, r, alt, share)
 
     closed = sinks[r[sinks] == sinks]
     group = pool[closed]+1
@@ -215,7 +271,8 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
 class History:
     """Track incision into rock and removable sediment on surviving columns."""
 
-    def __init__(self, grid, datum, base, parameters=Parameters()):
+    def __init__(self, grid, datum, base, parameters=Parameters(), *, massifs=None):
+        self.massifs = massifs
         self.grid, self.datum, self.p = grid, datum, parameters
         self.base = base
         self.cut = np.zeros(grid.shape)
@@ -241,6 +298,8 @@ class History:
             a.fill(0)
             a[target] = values
         base = state.elevation()
+        if self.massifs:
+            base += self.massifs.relief(state, base, self.datum)
         rise = np.zeros_like(base)
         rise[target] = base[target]-self.base[keep]
         self.base = base
@@ -265,7 +324,8 @@ class History:
         for sub in range(substeps):
             start = perf_counter()
             h = self.height
-            d = route(h, self.datum, seeds, self.p.loss)
+            d = route(h, self.datum, seeds, self.p.loss, facets=self.p.facets,
+                      channel_cells=self.p.channel_cells)
             if sub == 0:
                 self.start_marine = d["marine"]
             self.mean_flow += (d["runoff"]-d["loss"])/substeps
