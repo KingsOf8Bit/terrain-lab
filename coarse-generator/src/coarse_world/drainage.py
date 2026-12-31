@@ -1,0 +1,297 @@
+"""Wrapped D8 with equilibrium lakes and explicit spill edges.
+
+Indices are flat C-order cell numbers. Self receivers are terminals. Runoff
+is measured in equivalents of one cell's mean supply per unit time.
+"""
+import argparse
+from collections import defaultdict, deque
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from .connectivity import wrapped_labels
+from .water import marine_mask
+
+# Prefer cardinal links, then a fixed compass order, never clipped neighbors.
+D8 = ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))
+LOSS = 6.
+
+
+def ocean_seed(base, datum):
+    """Designate a deep site in the main tectonic sea before surface offsets."""
+    main = marine_mask(base, datum)
+    seed = np.zeros_like(main)
+    if main.any():
+        seed.flat[np.where(main, base, np.inf).argmin()] = True
+    return seed
+
+
+def connected(height, datum, seeds):
+    labels = wrapped_labels(height <= datum, diagonal=False)
+    wet = np.zeros(labels.max()+1, bool)
+    wet[labels[seeds]] = True
+    wet[0] = False
+    return wet[labels]
+
+
+def _links(h, datum):
+    """Yield neighbors and allowed links. No diagonal seawater leaks."""
+    ids = np.arange(h.size, dtype=np.int32).reshape(h.shape)
+    for dz, dx in D8:
+        j = np.roll(ids, (-dz, -dx), (0, 1))
+        # Four-connected water convention below datum, D8 on exposed rock.
+        allowed = True if not dz*dx else (h > datum) | (h.ravel()[j] > datum)
+        yield j, allowed, np.hypot(dx, dz)
+
+
+def _downhill(h, sea, datum):
+    r = np.arange(h.size, dtype=np.int32).reshape(h.shape)
+    slope = np.zeros_like(h)
+    for j, allowed, length in _links(h, datum):
+        drop = (h-h.ravel()[j])/length
+        take = allowed & (drop > slope) & ~sea
+        np.copyto(r, j, where=take)
+        np.copyto(slope, drop, where=take)
+
+    # Propagate across level ground from exits in simultaneous rings.
+    # The remaining level components are genuine pits. Collapse each to
+    # one representative, including an entirely flat, oceanless torus.
+    pending = (slope == 0) & ~sea
+    nz, nx = h.shape
+    while pending.any():
+        found = np.zeros_like(pending)
+        for j, allowed, _ in _links(h, datum):
+            take = pending & ~found & allowed & ~pending.ravel()[j] & (h == h.ravel()[j])
+            np.copyto(r, j, where=take)
+            found |= take
+        if not found.any():
+            break
+        pending &= ~found
+    for i in np.flatnonzero(pending):
+        if not pending.flat[i]:
+            continue
+        pending.flat[i] = False
+        queue = deque([int(i)])
+        while queue:
+            k = queue.popleft()
+            z, x = divmod(k, nx)
+            for dz, dx in D8:
+                j = (z+dz) % nz * nx + (x+dx) % nx
+                if pending.flat[j] and h.flat[k] == h.flat[j] and (not dz*dx or h.flat[k] > datum):
+                    pending.flat[j] = False
+                    r.flat[j] = k
+                    queue.append(j)
+    return r.ravel()
+
+
+def _roots(r):
+    a = r
+    for _ in range(r.size.bit_length()+1):
+        b = a[a]
+        if np.array_equal(b, a):
+            return a
+        a = b
+    raise RuntimeError("receiver cycle")
+
+
+def _saddles(h, datum, pits):
+    """Sorted divide links between pit catchments. All marine drains are -1."""
+    edges = []
+    for j, allowed, length in _links(h, datum):
+        j = j.ravel()
+        i = np.flatnonzero((pits != pits[j]) & np.ravel(allowed))
+        edges.append((i, j[i], np.full(i.size, length)))
+    i, j, lengths = (np.concatenate(a) for a in zip(*edges))
+    level = np.maximum(h.ravel()[i], h.ravel()[j])
+    # Symmetric total ordering makes every directed cycle a mutual pair.
+    order = np.lexsort((np.maximum(i,j), np.minimum(i,j), np.minimum(h.ravel()[i], h.ravel()[j]), lengths, level))
+    return i[order], j[order], level[order]
+
+
+@dataclass
+class Pool:
+    members: list
+    heights: np.ndarray
+    edge: tuple | None = None
+    incoming: int = 0
+    supply: float = 0.
+    cost: float = 0.
+    release: float = 0.
+
+
+def _balance(pools, owner, edges, loss):
+    """Solve downstream chains, then test mutual minima for coalescence."""
+    for p in pools.values():
+        p.edge = None
+        p.incoming = 0
+        p.supply = float(p.heights.size)
+        p.cost = np.inf
+        p.release = 0.
+    i, j, level = edges
+    a, b = owner[i], owner[j]
+    valid = np.flatnonzero((a >= 0) & (a != b))
+    first = valid[np.unique(a[valid], return_index=True)[1]]
+    for k in first:
+        p = pools[a[k]]
+        p.edge = (b[k], i[k], j[k], level[k])
+        p.cost = loss * np.searchsorted(p.heights, level[k])
+        if b[k] >= 0:
+            pools[b[k]].incoming += 1
+
+    ready = deque(p for p in pools.values() if not p.incoming)
+    while ready:
+        p = ready.popleft()
+        p.release = max(0., p.supply-p.cost)
+        if p.edge and p.edge[0] >= 0:
+            other = pools[p.edge[0]]
+            other.supply += p.release
+            other.incoming -= 1
+            if not other.incoming:
+                ready.append(other)
+
+    joins = []
+    for key, p in pools.items():
+        if not p.incoming or key > p.edge[0]:
+            continue
+        other = pools[p.edge[0]]
+        if p.supply + other.supply >= p.cost + other.cost:
+            joins.append(key)
+        else:
+            for src, dst in ((p, other), (other, p)):
+                src.release = max(0., src.supply-src.cost)
+                dst.supply += src.release
+    return joins
+
+
+def _lakes(h, sea, datum, r, loss):
+    pits = _roots(r).copy()
+    pits[sea.ravel()[pits]] = -1
+    owner = pits.copy()
+    cells = np.flatnonzero(pits >= 0)
+    groups = cells[np.argsort(pits[cells])]
+    ids, start = np.unique(pits[groups], return_index=True)
+    pools = {k: Pool([k], np.sort(h.ravel()[g]))
+             for k, g in zip(ids, np.split(groups, start[1:]))}
+    bridges = defaultdict(list)
+    edges = _saddles(h, datum, pits)
+    while joins := _balance(pools, owner, edges, loss):
+        remap = np.arange(h.size+1, dtype=np.int32)
+        remap[-1] = -1
+        for key in joins:
+            p = pools[key]
+            b, i, j, _ = p.edge
+            q = pools.pop(b)
+            bridges[pits[i]].append((j, i))
+            bridges[pits[j]].append((i, j))
+            p.members.extend(q.members)
+            p.heights = np.sort(np.concatenate((p.heights, q.heights)))
+            remap[b] = key
+        owner = remap[owner]
+
+    # Orient the merged pool's spanning tree toward its true exit. Reverse
+    # only the submerged path from pit to pass, preserving all tributaries.
+    def redirect(i, j):
+        while True:
+            nxt = r[i]
+            r[i] = j
+            if nxt == i:
+                break
+            i, j = nxt, i
+
+    fields = {name: np.zeros(h.size) for name in ("loss", "overflow", "lake_depth_m")}
+    fields["spill_m"] = np.full(h.size, np.nan)
+    fields["spill_to"] = np.full(h.size, -1, np.int32)
+    fields["basin"] = owner
+    water = np.full(h.size+1, -np.inf)
+    for key, p in pools.items():
+        if p.edge:
+            _, inside, outside, sill = p.edge
+            fields["spill_m"][inside] = sill
+            fields["spill_to"][inside] = outside
+        else:
+            sill = np.inf
+        if p.release > 0:
+            end = inside
+            redirect(inside, outside)
+            fields["overflow"][end] = p.release
+            water[key] = sill
+        else:
+            end = key
+            rank = min(int(p.supply/loss), len(p.heights)-1)
+            water[key] = min(sill, p.heights[rank])
+        fields["loss"][end] = p.supply-p.release
+        queue = [(pits[end], -1)]
+        while queue:
+            here, parent = queue.pop()
+            for i, j in bridges[here]:
+                if pits[i] != parent:
+                    redirect(i, j)
+                    queue.append((pits[i], here))
+    fields["lake_depth_m"] = np.maximum(0, water[owner]-h.ravel())
+    return fields
+
+
+def batches(receiver):
+    """Upstream to downstream nonterminal batches for scatter/gather solves."""
+    r = receiver.ravel()
+    live = np.flatnonzero(r != np.arange(r.size))
+    count = np.bincount(r[live], minlength=r.size)
+    layer = live[count[live] == 0]
+    remaining = live.size
+    while layer.size:
+        yield layer
+        remaining -= layer.size
+        j = r[layer]
+        np.subtract.at(count, j, 1)
+        layer = np.unique(j[(count[j] == 0) & (r[j] != j)])
+    if remaining:
+        raise RuntimeError("cycle in drainage")
+
+
+def route(height, datum, seeds, loss=LOSS):
+    h = np.asarray(height, dtype=float, order="C")
+    seeds = np.asarray(seeds, dtype=bool)
+    if (h.ndim != 2 or h.shape != seeds.shape or not np.isfinite(h).all()
+            or not np.isfinite(datum) or not np.isfinite(loss) or loss <= 0):
+        raise ValueError("expected finite terrain, datum, matching marine seeds and positive loss")
+    sea = connected(h, datum, seeds)
+    flow = np.where(sea, datum, h)
+    r = _downhill(flow, sea, datum)
+    fields = _lakes(flow, sea, datum, r, loss)
+    q = (~sea).ravel().astype(float)
+    for i in batches(r):
+        np.add.at(q, r[i], q[i]-fields["loss"][i])
+    if not np.isclose(q[sea.ravel()].sum()+fields["loss"].sum(), (~sea).sum(), atol=1e-6, rtol=0):
+        raise RuntimeError("runoff imbalance")
+    fields.update(receiver=r, outlet=_roots(r), runoff=q, marine=sea, seeds=seeds)
+    return {k: a.reshape(h.shape) for k, a in fields.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Route a frozen review checkpoint")
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--step", type=int)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    meta = json.loads((args.run/"metadata.json").read_text())
+    step = meta["steps"] if args.step is None else args.step
+    datum = meta["sea_level_m"]
+    with np.load(args.run/f"t{step}.npz") as data:
+        h = data["elevation_m"]
+        base = data["tectonic_m"] if "tectonic_m" in data else h
+        h.flags.writeable = False
+        start = perf_counter()
+        fields = route(h, datum, ocean_seed(base, datum))
+        elapsed = perf_counter()-start
+        np.testing.assert_array_equal(data["elevation_m"], h)
+    with args.out.open("xb") as out:
+        np.savez_compressed(out, **fields, elevation_m=h, datum=datum, loss_rate=LOSS)
+    print(args.out, elapsed, "seconds", np.isfinite(fields["spill_m"]).sum(), "pools",
+          np.count_nonzero(fields["overflow"]), "spilling", "unchanged elevation")
+
+
+if __name__ == "__main__":
+    main()

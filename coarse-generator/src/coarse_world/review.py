@@ -60,6 +60,16 @@ def run(args):
     snapshots = sorted(t for t in {0, 1, 4, 8, 12, 24, 96, args.steps} if t <= args.steps)
     hist = dict(settings=asdict(cfg), options=asdict(opts), args=vars(args), datum=level,
                 events=[], pitch=grid.cell_blocks, turn=24, dt=1, snapshots=snapshots)
+    surface = None
+    if args.surface or args.drainage:
+        from . import drainage, fluvial
+        hist["lake_loss"] = drainage.LOSS
+        if args.surface:
+            params = fluvial.Parameters.suspended() if args.suspended else fluvial.Parameters()
+            if args.creep:
+                params = replace(params, diffusivity=54_000.)
+            surface = fluvial.History(grid, level, state.elevation(), params)
+            hist["surface_model"] = asdict(surface.p)
     if args.margins:
         hist["margin_model"] = dict(amplitude_m=margins.AMPLITUDE_M, cooling=margins.COOLING_TIME,
                                      reach_cells=margins.REACH, min_heat=margins.MIN_HEAT,
@@ -69,9 +79,11 @@ def run(args):
     rows = []
     initial = state.original_m.sum()
     deleted = 0.
+    tectonic_s = diagnostic_s = 0.
     for t in range(args.steps+1):
+        start_step = perf_counter()
         if t:
-            old, tr = state, {}
+            old, tr, applied = state, {}, motion
             state, b = tectonics.advance(grid, old, motion, tr)
             deleted = account(old, state, tr, b, initial, deleted)
             # Advect damage by the actual motion. Preserve the external
@@ -82,9 +94,22 @@ def run(args):
         motion = respond(grid, state, drive, args.drag, args.rate)
         epochs.record(hist, state, motion.velocity_xz)
         hist["states"][-1]["drive"] = drive.velocity_xz.tolist()
+        tectonic_s += perf_counter()-start_step
+        if t and surface:
+            surface.advance(old, state, applied, tr, args.surface_substeps)
         if t in snapshots:
-            e = state.elevation()
+            e = surface.height if surface else state.elevation()
             layers = {k:v for k,v in vars(state).items() if k != "step"}
+            if surface:
+                layers.update(surface.fields())
+                if surface.rows:
+                    write_rows(folder/"surface.csv", surface.rows)
+            if args.drainage:
+                before = perf_counter()
+                seeds = drainage.ocean_seed(surface.base if surface else e, level)
+                layers.update(drainage.route(e, level, seeds))
+                diagnostic_s += perf_counter()-before
+            hist.update(tectonic_s=tectonic_s, diagnostic_routing_s=diagnostic_s)
             if t:
                 layers.update({k:tr[k] for k in ("thickening_m", "boundary_type", "breakup",
                                                   "stretched", "repair", "collision_load_m")})
@@ -120,11 +145,25 @@ def main():
         parser.add_argument("--" + flag, action="store_true")
     parser.add_argument("--margins", action="store_true",
                         help="enable experimental cooling of stretched continental margins")
+    parser.add_argument("--drainage", action="store_true",
+                        help="export frozen drainage on each saved elevation")
+    parser.add_argument("--surface", action="store_true",
+                        help="evolve erosion and sediment with internal runoff routing")
+    parser.add_argument("--suspended", action="store_true",
+                        help="couple local erosion and settling with longer transport")
+    parser.add_argument("--creep", action="store_true",
+                        help="add conservative hillslope transport")
+    parser.add_argument("--surface-substeps", type=int, default=1,
+                        help="equal surface intervals per tectonic step")
     parser.add_argument("--passive-only", action="store_true",
                         help="limit the margin response to undisturbed plate interiors")
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
+    if (args.creep or args.suspended) and not args.surface:
+        parser.error("--creep and --suspended require --surface")
+    if args.surface_substeps < 1:
+        parser.error("surface substeps must be positive")
     if args.passive_only and not args.margins:
         parser.error("--passive-only requires --margins")
     if args.steps < 0 or args.seed < 0:
