@@ -1,6 +1,6 @@
 # Coarse world
 
-See [M15 drainage and surface experiments](DRAINAGE.md) for frozen routing, coupled histories and the map review.
+See [M16 drainage and surface experiments](DRAINAGE.md) for frozen routing, coupled histories and the map review.
 
 See the [M13 map review](../runs/m13/decision.md) and [rendering guide](../docs/rendering-maps.md) for the long-horizon traction experiment and clean checkpoint images.
 

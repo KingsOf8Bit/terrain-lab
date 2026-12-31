@@ -68,6 +68,7 @@ def run(args):
             params = fluvial.Parameters.suspended() if args.suspended else fluvial.Parameters()
             if args.creep:
                 params = replace(params, diffusivity=54_000.)
+            params = replace(params, area_settling=args.area_settling)
             surface = fluvial.History(grid, level, state.elevation(), params)
             hist["surface_model"] = asdict(surface.p)
     if args.margins:
@@ -108,6 +109,8 @@ def run(args):
                 before = perf_counter()
                 seeds = drainage.ocean_seed(surface.base if surface else e, level)
                 layers.update(drainage.route(e, level, seeds))
+                if surface and t:
+                    layers.update(surface.interval_fields())
                 diagnostic_s += perf_counter()-before
             hist.update(tectonic_s=tectonic_s, diagnostic_routing_s=diagnostic_s)
             if t:
@@ -151,6 +154,8 @@ def main():
                         help="evolve erosion and sediment with internal runoff routing")
     parser.add_argument("--suspended", action="store_true",
                         help="couple local erosion and settling with longer transport")
+    parser.add_argument("--area-settling", action="store_true",
+                        help="spread lake deposits over wetted area up to local capacity")
     parser.add_argument("--creep", action="store_true",
                         help="add conservative hillslope transport")
     parser.add_argument("--surface-substeps", type=int, default=1,
@@ -160,8 +165,8 @@ def main():
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
-    if (args.creep or args.suspended) and not args.surface:
-        parser.error("--creep and --suspended require --surface")
+    if (args.creep or args.suspended or args.area_settling) and not args.surface:
+        parser.error("--creep, --suspended and --area-settling require --surface")
     if args.surface_substeps < 1:
         parser.error("surface substeps must be positive")
     if args.passive_only and not args.margins:

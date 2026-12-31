@@ -20,12 +20,42 @@ D8 = ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))
 LOSS = 6.
 
 
+def _reference(h, seeds):
+    """Anchor index ties to the input, even with several equal marine sites."""
+    if seeds.sum() == 1:
+        return int(seeds.argmax())
+    if np.count_nonzero(h == h.min()) == 1:
+        return int(h.argmin())
+    if np.count_nonzero(h == h.max()) == 1:
+        return int(h.argmax())
+    # Only needed for tied extrema. Rank periodic words by doubling their
+    # length, first within each row then across rows. Equal final ranks
+    # imply an exact translational symmetry of both inputs.
+    rank = 2*np.unique(h, return_inverse=True)[1] + seeds
+    for axis in (1, 0):
+        span = 1
+        while span < h.shape[axis]:
+            pair = rank*(int(rank.max())+1) + np.roll(rank, -span, axis)
+            rank = np.unique(pair, return_inverse=True)[1]
+            if np.count_nonzero(rank == 0) == 1:
+                return int(rank.argmin())
+            span *= 2
+    return int(rank.argmin())
+
+
 def ocean_seed(base, datum):
     """Designate a deep site in the main tectonic sea before surface offsets."""
     main = marine_mask(base, datum)
     seed = np.zeros_like(main)
     if main.any():
-        seed.flat[np.where(main, base, np.inf).argmin()] = True
+        candidates = main & (base == base[main].min())
+        index = candidates.argmax()
+        if candidates.sum() > 1:
+            origin = divmod(_reference(base, candidates), base.shape[1])
+            ids = np.arange(base.size).reshape(base.shape)
+            rank = np.roll(ids, origin, axis=(0, 1))
+            index = np.where(candidates, rank, base.size).argmin()
+        seed.flat[index] = True
     return seed
 
 
@@ -47,7 +77,7 @@ def _links(h, datum):
         yield j, allowed, np.hypot(dx, dz)
 
 
-def _downhill(h, sea, datum):
+def _downhill(h, sea, datum, rank):
     r = np.arange(h.size, dtype=np.int32).reshape(h.shape)
     slope = np.zeros_like(h)
     for j, allowed, length in _links(h, datum):
@@ -70,7 +100,8 @@ def _downhill(h, sea, datum):
         if not found.any():
             break
         pending &= ~found
-    for i in np.flatnonzero(pending):
+    pits = np.flatnonzero(pending)
+    for i in pits[np.argsort(rank[pits])]:
         if not pending.flat[i]:
             continue
         pending.flat[i] = False
@@ -97,7 +128,7 @@ def _roots(r):
     raise RuntimeError("receiver cycle")
 
 
-def _saddles(h, datum, pits):
+def _saddles(h, datum, pits, rank):
     """Sorted divide links between pit catchments. All marine drains are -1."""
     edges = []
     for j, allowed, length in _links(h, datum):
@@ -107,13 +138,13 @@ def _saddles(h, datum, pits):
     i, j, lengths = (np.concatenate(a) for a in zip(*edges))
     level = np.maximum(h.ravel()[i], h.ravel()[j])
     # Symmetric total ordering makes every directed cycle a mutual pair.
-    order = np.lexsort((np.maximum(i,j), np.minimum(i,j), np.minimum(h.ravel()[i], h.ravel()[j]), lengths, level))
+    order = np.lexsort((np.maximum(rank[i], rank[j]), np.minimum(rank[i], rank[j]),
+                        np.minimum(h.ravel()[i], h.ravel()[j]), lengths, level))
     return i[order], j[order], level[order]
 
 
 @dataclass
 class Pool:
-    members: list
     heights: np.ndarray
     edge: tuple | None = None
     incoming: int = 0
@@ -166,27 +197,31 @@ def _balance(pools, owner, edges, loss):
     return joins
 
 
-def _lakes(h, sea, datum, r, loss):
+def _lakes(h, sea, datum, r, loss, rank):
     pits = _roots(r).copy()
     pits[sea.ravel()[pits]] = -1
     owner = pits.copy()
     cells = np.flatnonzero(pits >= 0)
     groups = cells[np.argsort(pits[cells])]
     ids, start = np.unique(pits[groups], return_index=True)
-    pools = {k: Pool([k], np.sort(h.ravel()[g]))
+    pools = {k: Pool(np.sort(h.ravel()[g]))
              for k, g in zip(ids, np.split(groups, start[1:]))}
     bridges = defaultdict(list)
-    edges = _saddles(h, datum, pits)
+    edges = _saddles(h, datum, pits, rank)
     while joins := _balance(pools, owner, edges, loss):
         remap = np.arange(h.size+1, dtype=np.int32)
         remap[-1] = -1
         for key in joins:
             p = pools[key]
             b, i, j, _ = p.edge
+            # Mutual partners have one symmetric saddle. Keep the deepest
+            # pit as the representative regardless of enumeration order.
+            if (h.flat[b], rank[b]) < (h.flat[key], rank[key]):
+                key, b = b, key
+                p = pools[key]
             q = pools.pop(b)
             bridges[pits[i]].append((j, i))
             bridges[pits[j]].append((i, j))
-            p.members.extend(q.members)
             p.heights = np.sort(np.concatenate((p.heights, q.heights)))
             remap[b] = key
         owner = remap[owner]
@@ -251,7 +286,12 @@ def batches(receiver):
         raise RuntimeError("cycle in drainage")
 
 
-def route(height, datum, seeds, loss=LOSS):
+def route(height, datum, seeds, loss=LOSS, *, origin=None):
+    """Use a physical reference for residual ties, including level floors.
+
+    The review runner has one designated seed. Callers with symmetric
+    terrain and no unique seed can supply a co-moving (z, x) reference.
+    """
     h = np.asarray(height, dtype=float, order="C")
     seeds = np.asarray(seeds, dtype=bool)
     if (h.ndim != 2 or h.shape != seeds.shape or not np.isfinite(h).all()
@@ -259,11 +299,19 @@ def route(height, datum, seeds, loss=LOSS):
         raise ValueError("expected finite terrain, datum, matching marine seeds and positive loss")
     sea = connected(h, datum, seeds)
     flow = np.where(sea, datum, h)
-    r = _downhill(flow, sea, datum)
-    fields = _lakes(flow, sea, datum, r, loss)
+    if origin is None:
+        origin = divmod(_reference(h, seeds), h.shape[1])
+    sites = np.arange(h.size, dtype=np.int32).reshape(h.shape)
+    rank = np.roll(sites, origin, axis=(0, 1)).ravel()
+    r = _downhill(flow, sea, datum, rank)
+    fields = _lakes(flow, sea, datum, r, loss, rank)
     q = (~sea).ravel().astype(float)
     for i in batches(r):
         np.add.at(q, r[i], q[i]-fields["loss"][i])
+    ends = fields["loss"] > 0
+    if not np.allclose(q[ends]-fields["loss"][ends], fields["overflow"][ends],
+                       rtol=0, atol=1e-6):
+        raise RuntimeError("pool release disagrees with routed discharge")
     if not np.isclose(q[sea.ravel()].sum()+fields["loss"].sum(), (~sea).sum(), atol=1e-6, rtol=0):
         raise RuntimeError("runoff imbalance")
     fields.update(receiver=r, outlet=_roots(r), runoff=q, marine=sea, seeds=seeds)

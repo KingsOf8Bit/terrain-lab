@@ -1,7 +1,7 @@
-# M15 • wrapped drainage and surface evolution
+# M16 • wrapped drainage and surface evolution
 
 M13 traction stays the review default. M14 margins and all surface processes
-are optional. See [map review](../runs/m15/decision.md). Commands run from
+are optional. See [M16 map review](../runs/m16/decision.md) and the [M15 comparison](../runs/m15/decision.md). Commands run from
 `coarse-generator/` with the locked environment and fresh output paths.
 
 ```bash
@@ -9,14 +9,14 @@ export UV_CACHE_DIR=/tmp/terrain-uv MPLCONFIGDIR=/tmp/terrain-mpl OPENBLAS_NUM_T
 uv run --no-sync python -m coarse_world.drainage ../runs/m13/traction/2026 --step 192 --out ../runs/frozen-2026.npz
 uv run --no-sync python -m coarse_world.review --seed 2026 --traction --drainage --surface --suspended --creep --out ../runs/surface-2026
 uv run --no-sync pytest -q --tb=short
-bash tests/drainage_run.sh ../runs/m15-replay
+bash tests/surface_run.sh ../runs/m16-replay
 ```
 
 The standalone command reads a saved checkpoint without replay. On review,
 `--drainage` exports routing on completed snapshots. `--surface` evolves
 terrain from step zero with internal routing, independently of diagnostic
 export. `--surface-substeps 2` rebuilds the network twice per tectonic unit.
-The full batch needs the original M13 controls and manifest. Compare t192
+The full batch uses the M15 saved runs, source snapshot and checksum manifest. Compare t192
 PNGs using the [rendering guide](../docs/rendering-maps.md).
 
 ## Water
@@ -30,14 +30,16 @@ PNGs using the [rendering guide](../docs/rendering-maps.md).
   cannot leak across a dry sill.
 * Steepest descent uses D8 with diagonal length √2 and marine head at
   datum. Equal slopes use fixed compass order. Rings advance across flats
-  from lower exits. A closed flat gets one representative. Numbered sites
-  resolve residual ties on closed flats, tied passes and tied marine seeds.
-  Such ties can change paths under a cyclic permutation. Cell numbers
-  themselves always change. Test unambiguous joins and corners on both
-  grid shapes, and repeat flat routing on an identical cut.
+  from lower exits. Use the deepest pit for a merged pool. Break remaining
+  ties relative to the marine seed. With several seeds or none, use a
+  unique minimum, maximum or lexicographic ordering of periodic rows.
+  In exact translational symmetry a unique physical site cannot be inferred.
+  Pass a co-moving `origin=(z,x)` to `route` for those tests. As in M15,
+  if separate seas tie in both size and minimum height, explicitly designate
+  the reference sea to avoid a component-label tie.
 * Collapse raw catchments to pits or marine drains. Rank all inter-catchment
   links by the higher endpoint, then length, lower endpoint and unordered
-  cell IDs. Each inland pool proposes its lowest pass. Global edge ordering
+  origin-relative cell IDs. Each inland pool proposes its lowest pass. Global edge ordering
   limits cycles to mutual minima. Accumulate supply along the acyclic
   branches. Merge mutual partners when combined supply can sustain both
   at their common sill, then recompute the proposals. Otherwise only the
@@ -76,7 +78,8 @@ not refine tectonic transport.
 * The split trial settles a fraction .22/(1+slope/.003) on reaches, bounded
   by the lowest incoming head. Trap 85% at overflowing lakes, all at closed
   sinks, limited to lake accommodation. Mix by available depth. A subcell
-  closed lake uses the next higher bed or sill. Book unplaced closed excess
+  closed lake uses the next higher bed or sill. All cells at its minimum
+  share that accommodation and skip in-channel settling. Book unplaced closed excess
   separately. At marine outlets a conservative lazy random walk mixes
   discharge-delivered sediment for three cells of travel at most. Blocked
   shares stay put. Retain 45% up to datum + 2 m, allowing emergence only
@@ -95,6 +98,10 @@ not refine tectonic transport.
   4/6 and diagonal 1/6. Diffusivity is 54,000 m² per model unit. Submerged
   cells receive material but supply none. Stability is checked against
   pitch and timestep. This is additional gross mobilization and deposition.
+* `--area-settling` is a separate trial. It spreads trapped sediment evenly
+  over wetted cells, limiting thickness by water depth and redistributing
+  unused shares within the same pool. Neither the trap law nor total
+  available space changes. Without this flag, deposition scales with depth.
 
 ## Reading the outputs
 
@@ -107,6 +114,14 @@ NaN and −1 elsewhere. `runoff` is incoming accumulation before local
 `lake_depth_m` distinguish connectivity and estimated inland water.
 The guide's clean maps and `depth_m` depict datum-relative height only.
 
+With both switches enabled, post-initial checkpoints include
+`marine_before` after rock transport and before surface work.
+`mean_discharge`, `mean_mouth` and `mean_overflow` average the flow
+after basin losses, marine deliveries and active spill releases used
+by the equal substeps of this one tectonic interval. The ordinary
+`runoff`, `marine` and `overflow` arrays describe a fresh solve on the
+completed bed. A large final mouth could have received little sediment.
+
 `erosion_m` and `deposition_m` sum the last tectonic step's surface passes.
 `cut_m` and `sediment_m` are surviving history, referenced to `tectonic_m`.
 In surface.csv, material quantities sum metres over equal cells. Multiply
@@ -116,10 +131,14 @@ deposited. Creep is included on both sides. Flooding and isolation count
 immediate changes at fixed rock within each interval. The separate paired
 comparison includes all inherited offsets. Major reaches carry ≥200 units
 outside submerged cells. Match transported IDs and receiver IDs, testing
-rises over 1 m. Half-step link tracking uses the previous substep. Timing
+rises over 1 m. On substep zero compare the initial routes of consecutive
+tectonic intervals. Compare full net lowering with full uplift. The first
+row also reports `interval_isolated` and `interval_flooded` between the
+initial and final surfaces. Other substeps have zeroes in these interval
+columns. Individual `isolated` and `flooded` counts still apply per pass. Timing
 columns are elapsed seconds, with diagnostic rerouting in history.json.
 
-[Replay scripts](tests/drainage_run.sh) generate controlled outputs,
+[Replay scripts](tests/surface_run.sh) generate controlled outputs,
 checkpoint arrays, clean maps and comparative tables. Pairs use common
 nonmarine sites. Nearby counts major-mouth catchment cells still reaching
 a marine outlet within five wrapped cells of their prior mouth. Changed

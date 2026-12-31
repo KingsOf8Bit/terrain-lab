@@ -1,0 +1,12 @@
+--- a/coarse-generator/src/coarse_world/fluvial.py
++++ b/coarse-generator/src/coarse_world/fluvial.py
+@@ -72 +72 @@
+-def evolve(grid, height, datum, drainage, province, dt, p=Parameters()):
++def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, details=None):
+@@ -157,0 +158,2 @@
++    if details is not None:
++        details["reach"] = deposit.copy()
+@@ -173,0 +176,3 @@
++    if details is not None:
++        details.update(lake=space*filled[pool+1], mouth=marine, delivery=delivery.ravel(),
++                       creep=added.ravel() if p.diffusivity else np.zeros_like(h))

@@ -24,6 +24,7 @@ class Parameters:
     major_cells: int = 200
     concentration: bool = False
     diffusivity: float = 0.  # square metres per model time
+    area_settling: bool = False
 
     @classmethod
     def suspended(cls):
@@ -69,7 +70,25 @@ def _creep(head, submerged, rate):
     return removed, added
 
 
-def evolve(grid, height, datum, drainage, province, dt, p=Parameters()):
+def _settle_by_area(space, group, trapped):
+    """Mix uniformly over wetted area, redistributing at shallow limits."""
+    cells = np.flatnonzero(space > 0)
+    cells = cells[np.argsort(group[cells])]
+    out = np.zeros_like(space)
+    ids, starts = np.unique(group[cells], return_index=True)
+    for key, chunk in zip(ids, np.split(cells, starts[1:])):
+        room = space[chunk]
+        thickness = trapped[key]/len(chunk)
+        if thickness > room.min():
+            # Find the first unsaturated depth after filling shallower cells.
+            shallow = np.sort(room)
+            rest = trapped[key] - np.r_[0., shallow[:-1].cumsum()]
+            thickness = np.max(rest / np.arange(len(chunk), 0, -1))
+        out[chunk] = np.minimum(room, thickness)
+    return out
+
+
+def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, details=None):
     """Return gross entrainment, deposition and cell-metre ledger for one step."""
     h = height.ravel().astype(float)
     d = {k: a.ravel() for k, a in drainage.items()}
@@ -124,9 +143,13 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters()):
         np.minimum.at(ceiling, pool[higher]+1, h[higher])
         passes = np.isfinite(d["spill_m"])
         np.minimum.at(ceiling, pool[passes]+1, d["spill_m"][passes])
-        space[small] = np.maximum(0, ceiling[pool[small]+1]-h[small])
+        # A closed subcell lake can occupy a level floor. Every tied
+        # bottom cell is a lake receiver, not a serial settling reach.
+        bottom = h == floor[pool+1]
+        fraction[bottom] = 0
+        space[bottom] = np.maximum(0, ceiling[pool[bottom]+1]-h[bottom])
         space[~np.isfinite(space)] = 0
-        capacity[pool[small]+1] = space[small]
+        capacity = np.bincount(pool+1, weights=space, minlength=h.size+1)
 
     trapped = np.zeros_like(capacity)
     if p.concentration:
@@ -155,8 +178,14 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters()):
     trapped[group] = np.minimum(capacity[group], load[closed])
     unresolved = (load[closed]-trapped[group]).sum()
     reaches = deposit.sum()
-    filled = np.divide(trapped, capacity, out=np.zeros_like(trapped), where=capacity > 0)
-    deposit += space * filled[pool+1]
+    if details is not None:
+        details["reach"] = deposit.copy()
+    if p.area_settling:
+        lake = _settle_by_area(space, pool+1, trapped)
+    else:
+        filled = np.divide(trapped, capacity, out=np.zeros_like(trapped), where=capacity > 0)
+        lake = space * filled[pool+1]
+    deposit += lake
 
     delivery = np.where(sea, load, 0).reshape(grid.shape)
     plume = _plume(delivery, drainage["marine"], p.plume_steps)
@@ -171,6 +200,9 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters()):
         erosion += removed.ravel()
         deposit += added.ravel()
         creep = removed.sum()
+    if details is not None:
+        details.update(lake=lake, mouth=marine, delivery=delivery.ravel(),
+                       creep=added.ravel() if p.diffusivity else np.zeros_like(h))
     residual = erosion.sum()-deposit.sum()-offshore-unresolved
     if abs(residual) > 1e-6:
         raise RuntimeError("sediment imbalance")
@@ -223,14 +255,22 @@ class History:
         start = perf_counter()
         previous = self.stock.sum()
         removed, rise = self._carry(old, state, motion, trace)
-        carry_time = perf_counter()-start
         self.erosion = np.zeros_like(self.cut)
         self.deposit = np.zeros_like(self.cut)
+        self.mean_flow = np.zeros_like(self.cut)
+        self.mean_mouth = np.zeros_like(self.cut)
+        self.mean_overflow = np.zeros_like(self.cut)
+        seeds = ocean_seed(self.base, self.datum)
+        carry_time = perf_counter()-start
         for sub in range(substeps):
             start = perf_counter()
             h = self.height
-            seeds = ocean_seed(self.base, self.datum)
             d = route(h, self.datum, seeds, self.p.loss)
+            if sub == 0:
+                self.start_marine = d["marine"]
+            self.mean_flow += (d["runoff"]-d["loss"])/substeps
+            self.mean_mouth += np.where(d["marine"], d["runoff"], 0)/substeps
+            self.mean_overflow += d["overflow"]/substeps
             routed = perf_counter()
             eroded, placed, row = evolve(self.grid, h, self.datum, d, state.seed_province,
                                          1/substeps, self.p)
@@ -251,21 +291,37 @@ class History:
                        flooded=flooded.sum(), exposed=(d["marine"] & ~sea).sum()-isolated.sum(),
                        isolated=isolated.sum(), carry_s=carry_time, routing_s=routed-start,
                        update_s=updated-routed, flooding_s=perf_counter()-updated)
-            major = (~d["marine"] & (d["lake_depth_m"] == 0) &
-                     (d["runoff"]-d["loss"] >= self.p.major_cells))
-            ids = state.crust_id.ravel()[d["receiver"]]
-            prior = self.trunks if self.trunks is not None else np.zeros_like(major)
-            rising = prior & (rise > 1)
-            same = major & rising & (ids == self.receiver_id) if self.trunks is not None else rising
-            row.update(major=major.sum(), prior=prior.sum(), retained=(prior & major).sum(),
-                       rising=rising.sum(), same_link=same.sum(), rise_m=rise[same].sum(),
-                       net_cut_m=(eroded-placed)[same].sum(),
-                       kept_pace=(same & (eroded-placed >= rise)).sum())
-            self.trunks, self.receiver_id = major, ids
+            # Compare the same phase of successive tectonic steps. Report
+            # the full interval's net change on its first ledger row.
+            row.update(major=0, prior=0, retained=0, rising=0, same_link=0,
+                       rise_m=0., net_cut_m=0., kept_pace=0,
+                       interval_isolated=0, interval_flooded=0)
+            if sub == 0:
+                major = (~d["marine"] & (d["lake_depth_m"] == 0) &
+                         (d["runoff"]-d["loss"] >= self.p.major_cells))
+                ids = state.crust_id.ravel()[d["receiver"]]
+                prior = self.trunks if self.trunks is not None else np.zeros_like(major)
+                rising = prior & (rise > 1)
+                same = major & rising & (ids == self.receiver_id) if self.trunks is not None else rising
+                row.update(major=major.sum(), prior=prior.sum(), retained=(prior & major).sum(),
+                           rising=rising.sum(), same_link=same.sum(), rise_m=rise[same].sum())
+                self.trunks, self.receiver_id = major, ids
             self.rows.append(row)
             previous = self.stock.sum()
             removed = carry_time = 0.
-            rise.fill(0)
+        net = self.erosion-self.deposit
+        self.rows[-substeps].update(
+            net_cut_m=net[same].sum(), kept_pace=(same & (net >= rise)).sum(),
+            interval_isolated=(self.start_marine & ~sea & (self.height <= self.datum)).sum(),
+            interval_flooded=(~self.start_marine & sea).sum())
+
+    def interval_fields(self):
+        """Flow used to evolve the last tectonic interval, before each update."""
+        empty = np.zeros_like(self.cut)
+        return dict(mean_discharge=getattr(self, "mean_flow", empty),
+                    mean_mouth=getattr(self, "mean_mouth", empty),
+                    mean_overflow=getattr(self, "mean_overflow", empty),
+                    marine_before=getattr(self, "start_marine", empty.astype(bool)))
 
     def fields(self):
         return dict(tectonic_m=self.base, cut_m=self.cut, sediment_m=self.stock,
