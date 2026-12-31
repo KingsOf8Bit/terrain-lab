@@ -1,0 +1,6 @@
+{"grid":[512,512],"seeds":[2026,137,61],"checkpoints":[0,24,96,192],"dt":1,
+ "turn_period":24,"damage_period":6,"reference":"../runs/m10","arm":"after",
+ "event_steps":[24,96,121,169],"daily_fields":[2026],
+ "tags":["original continental volume","original continental volume >=32 cells inland at initial 30% dry"],
+ "land_thresholds":[8,16,32,48,64],"layouts":["after","cluster"],
+ "datums":["original fixed draw for material audit","fixed initial 70th percentile for geometry","instantaneous 70th percentile diagnostic only"]}

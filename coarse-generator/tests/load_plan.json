@@ -1,0 +1,8 @@
+{
+ "grid":[512,512],"dt":1,"turn":24,"damage":6,"snapshots":[0,1,2,3,4,5,8,12,24,96,192],
+ "pilot":[61,137,2026],"holdout":[718,1103,8441],
+ "control":"M10 after and cluster, M11 tag audit",
+ "initial_dry":[0.30,0.35,0.40],"distances":[8,16,32,48,64],
+ "sequence":["strip and rift","underthrust only","underthrust and distributed extension on both layouts","one initial footprint trial if labels too scarce","holdout","independent ridge and relief probes"],
+ "criterion":"compare final coverage, exposed ocean, inland >=32 and offshore >=48, with dry30 rethreshold for arrangement only"
+}

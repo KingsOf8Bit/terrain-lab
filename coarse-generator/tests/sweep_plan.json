@@ -1,0 +1,7 @@
+{"grid":[512,512],"dt":1,"turn_period":24,"damage_period":6,
+ "checkpoints":[0,24,96,192],"long":[2026,137,61],
+ "initial":[42,137,2026,7,61,311,997,4093],
+ "order":["physics","original vs corrected 2026 then 137 and 61","paired layouts","secondary diagnostics"],
+ "coverage":"initial triangular marine target fixed datum",
+ "layouts":"hierarchy and clustered only, 70th percentile initial datum each",
+ "thresholds":[16,32,48,64],"subduction":true,"arcs":true,"epochs":true}

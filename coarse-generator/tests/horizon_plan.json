@@ -1,0 +1,11 @@
+{
+ "grid":[512,512], "dt":1, "seeds":[42,137,2026,7,61,311,997,4093],
+ "modes":["fixed","epochs"], "checkpoints":[0,6,12,24,48,96,144,192],
+ "long_epochs":[42,137,61,2026], "long_fixed":[2026],
+ "extra_2026":"hold directions for 24 time units between turns, retain 6-unit failure checks",
+ "short_duration":24, "damage_period":6, "turn_period":6, "subduction":"on","ocean_arcs":"on",
+ "coverage":"zero datum, initial triangular 0.60/0.70/0.80 and matched initial 70% marine, fixed throughout",
+ "refinement":"seed 2026 128x96, duration 48, identical prescribed turns every 12, speed components 0.75, dt 1, 0.5 and 0.25. No splitting in refinement to ensure matched commands",
+ "budget":"12 minutes wall for world simulations, up to 3 workers, 6 minutes postprocessing",
+ "far_cells":[32,48,64], "persistent_min_states":4
+}

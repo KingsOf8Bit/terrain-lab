@@ -1,0 +1,18 @@
+{
+  "input_plan": "plan.json",
+  "reference_history": "../m10/{after,cluster}/{seed}/history.json",
+  "axes": ["z","x"],
+  "cell_pitch_blocks": 2609.0625,
+  "additional_tag": "initially dry continental thickness at original fixed datum",
+  "mixing": "proportional at recorded allocation, numerical repair untagged",
+  "geography_roll_zx": [192,320],
+  "land_connectivity": 8,
+  "marine_connectivity": 4,
+  "basin_depth_limits_m": [0,2000,4000],
+  "strip": {"grid_xz":[320,24],"continental_m":38000,"velocity_xz":[[1,0],[0,0]],"steps":48,"datum":0},
+  "trace_seed": 2026,
+  "traces_zx": {"donor_start":[29,436],"rupture":[36,421],"collision_121":[183,235],"facet_end":[440,131],"band_end":[430,216]},
+  "controls_121": ["observed","move cuts by z+71 x+83","hold t=119 commands","ridge thickness equal to western column"],
+  "turn_window_lengths": [1,6],
+  "review_gate": "no production change"
+}

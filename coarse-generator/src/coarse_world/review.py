@@ -1,0 +1,123 @@
+"""Generate a long-horizon world and render its final checkpoint."""
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from . import epochs, tectonics
+from .export import write_fields, write_metadata
+from .grid import Grid
+from .horizon import ledger, write_rows
+from .resistance import respond
+from .shortening import Processes
+from .subduction import Subduction
+
+
+def account(old, state, trace, b, initial, deleted):
+    ledger(old, state, trace, b)
+    loss = trace["loss_cause"] == 4
+    ocean = old.thickness_m[loss & (old.crust_type == 0)].sum()
+    repair = state.thickness_m[trace["repair"] & (state.crust_type == 0)].sum()
+    active = (state.thickness_m * state.crust_type).sum()
+    total = state.thickness_m.sum() + b["lower_m"]
+    residual = (total - old.thickness_m.sum() - old.buried_m.sum()
+                - b["created_thickness_m"] + b["subducted_thickness_m"]
+                + b["unsupported_thickness_m"] + b["numerical_removals_thickness_m"]
+                + b["lower_deleted_m"] + b["cap_loss_m"])
+    original = state.original_m + state.buried_original_m
+    deleted += b["original_deleted_m"]
+    assert abs(residual) < .001 and abs(original.sum() + deleted - initial) < .001
+    assert (state.original_m <= state.thickness_m + .001).all()
+    assert (state.buried_original_m <= state.buried_m + .001).all()
+    assert not original[state.crust_type == 0].any()
+    b.update(numerical_ocean_m=ocean, numerical_continent_m=b["numerical_removals_thickness_m"]-ocean,
+             repair_ocean_m=repair, repair_continent_m=b["repair_thickness_m"]-repair,
+             active_m=active, total_m=total, combined_residual=residual,
+             original_m=original.sum(), original_residual=original.sum()+deleted-initial,
+             copy_m=active+b["lower_m"]-original.sum(), max_lower_m=state.buried_m.max())
+    return deleted
+
+
+def run(args):
+    start = perf_counter()
+    grid = Grid(args.nx, args.nz)
+    folder = args.out
+    folder.mkdir(parents=True)
+    cfg = tectonics.Config(subduction=Subduction(), ocean_arcs=True, reorganize=True)
+    # M12 footprint comparison datum, fixed before any variants run.
+    reference, _ = tectonics.initialize(grid, args.seed, cfg)
+    level = float(np.quantile(reference.elevation(), .70))
+    opts = Processes(underthrust=True, distributed_rift=True, core_offset=args.offset,
+                     mobile_axis=args.axis, evolving_supply=args.supply, tapered_rift=args.taper,
+                     variable_capacity=args.capacity, varied_shapes=args.shapes)
+    state, drive = tectonics.initialize(grid, args.seed, cfg, processes=opts, clustered=args.cluster)
+    snapshots = sorted(t for t in {0, 1, 4, 8, 12, 24, 96, args.steps} if t <= args.steps)
+    hist = dict(settings=asdict(cfg), options=asdict(opts), args=vars(args), datum=level,
+                events=[], pitch=grid.cell_blocks, turn=24, dt=1, snapshots=snapshots)
+    (folder/"config.json").write_text(json.dumps(hist, indent=2, default=str))
+    write_metadata(folder, grid, args.seed, level, steps=args.steps)
+    rows = []
+    initial = state.original_m.sum()
+    deleted = 0.
+    for t in range(args.steps+1):
+        if t:
+            old, tr = state, {}
+            state, b = tectonics.advance(grid, old, motion, tr)
+            deleted = account(old, state, tr, b, initial, deleted)
+            # Advect damage by the actual motion. Preserve the external
+            # compass schedule (including its own endogenous daughters).
+            drive = epochs.reorganize(grid, old, state, drive, args.seed, hist["events"], 24,
+                                      realized=motion.velocity_xz, sustained=args.traction)
+            rows.append(b)
+        motion = respond(grid, state, drive, args.drag, args.rate)
+        epochs.record(hist, state, motion.velocity_xz)
+        hist["states"][-1]["drive"] = drive.velocity_xz.tolist()
+        if t in snapshots:
+            e = state.elevation()
+            layers = {k:v for k,v in vars(state).items() if k != "step"}
+            if t:
+                layers.update({k:tr[k] for k in ("thickening_m", "boundary_type", "breakup",
+                                                  "stretched", "repair", "collision_load_m")})
+            file = folder/f"t{t}.npz"
+            write_fields(file, e, level, **layers)
+            with np.load(file) as data:
+                np.testing.assert_array_equal(data["elevation_m"], e)
+                np.testing.assert_array_equal(data["depth_m"], np.maximum(0, level-e))
+            if rows:
+                write_rows(folder/"budget.csv", rows)
+            hist["runtime_s"] = perf_counter()-start
+            (folder/"history.json").write_text(json.dumps(hist, default=str))
+            print(folder, t, round(hist["runtime_s"], 2), (e>level).mean(), state.crust_type.mean(), flush=True)
+
+
+    from .render import clean_map
+    clean_map(e, level, folder / f"t{args.steps}.png")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--nx", type=int, default=512)
+    parser.add_argument("--nz", type=int, default=512)
+    parser.add_argument("--steps", type=int, default=192)
+    parser.add_argument("--drag", type=float, default=.06)
+    parser.add_argument("--rate", type=float, default=1.)
+    parser.add_argument("--offset", type=float, default=.65)
+    for flag in ("axis", "supply", "capacity", "shapes", "cluster", "taper"):
+        parser.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
+                        help="use sustained drive for damage while advecting by actual motion")
+    args = parser.parse_args()
+    if args.steps < 0 or args.seed < 0:
+        parser.error("seed and steps must be nonnegative")
+    if not (0 < args.rate <= 1 and np.isfinite(args.drag) and args.drag >= 0):
+        parser.error("expected rate in (0, 1] and finite nonnegative drag")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
