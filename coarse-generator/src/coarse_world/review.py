@@ -79,7 +79,8 @@ def run(args):
             params = replace(params, area_settling=args.area_settling,
                              facets=args.facets, channel_cells=args.channel_cells,
                              valley_width=args.valley_width)
-            surface = fluvial.History(grid, level, state.elevation(), params, massifs=massifs)
+            surface = fluvial.History(grid, level, state.elevation(), params, massifs=massifs,
+                                      arc_build_time=args.arc_build_time)
             hist["surface_model"] = asdict(surface.p)
     if args.margins:
         hist["margin_model"] = dict(amplitude_m=margins.AMPLITUDE_M, cooling=margins.COOLING_TIME,
@@ -113,8 +114,12 @@ def run(args):
             layers = {k:v for k,v in vars(state).items() if k != "step"}
             if not t:
                 layers.update(origins)
+            if args.arc_build_time is not None:
+                layers["arc_target_m"] = layers.pop("arc_m")
+                if surface.volcanism.rows:
+                    write_rows(folder/"volcanism.csv", surface.volcanism.rows)
             if massifs:
-                rock = state.elevation()
+                rock = state.elevation(include_arc=args.arc_build_time is None)
                 layers["reference_m"] = rock
                 layers["massif_m"] = massifs.relief(state, rock, level)
                 if not surface:
@@ -183,6 +188,8 @@ def main():
                         help="export frozen drainage on each saved elevation")
     parser.add_argument("--surface", action="store_true",
                         help="evolve erosion and sediment with internal runoff routing")
+    parser.add_argument("--arc-build-time", type=float, metavar="STEPS",
+                        help="replace transient ocean arcs with construction over this e-folding time")
     parser.add_argument("--suspended", action="store_true",
                         help="couple local erosion and settling with longer transport")
     parser.add_argument("--area-settling", action="store_true",
@@ -196,6 +203,9 @@ def main():
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
+    if args.arc_build_time is not None:
+        if not args.surface or not np.isfinite(args.arc_build_time) or args.arc_build_time <= 0:
+            parser.error("--arc-build-time requires --surface and a finite positive time")
     if not 0 <= args.massifs <= 1:
         parser.error("--massifs accepts a fraction in [0, 1]")
     if args.valley_width and not args.surface:

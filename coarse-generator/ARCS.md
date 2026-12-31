@@ -1,5 +1,8 @@
 # Oceanic arcs and seed 2026 highland review
 
+This describes the active-only control. See [M19](REMNANTS.md) for
+experimental construction and the fate of inactive arcs.
+
 The archive in `../runs/m7/baseline/` holds the two previous subduction arms,
 comparisons, budgets and a pre-change code snapshot. The original `../runs/m6/`
 remains in place. The new arcs-off runs match every archived array in the

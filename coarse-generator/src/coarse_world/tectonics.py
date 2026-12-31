@@ -49,13 +49,14 @@ class World(Parcels):
     def province(self):
         return np.where(self.deformation_age == 0, ACTIVE, self.seed_province)
 
-    def elevation(self):
+    def elevation(self, *, include_arc=True):
         # Thickness already includes the increments recorded in uplift_m.
         ocean = ocean_elevation(self.age_steps, (self.thickness_m - 7000) * 0.5)
         land = (self.thickness_m - 32_000) * 0.14
         # Regional support across adjacent cells. Never smooth material fields.
         base = _triangular_mean(np.where(self.crust_type, land, ocean), 1)
-        return base + self.trench_m + self.belt_m + self.arc_m
+        rock = base + self.trench_m + self.belt_m
+        return rock + self.arc_m if include_arc else rock
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -75,8 +76,8 @@ class MarginWorld(LayeredWorld):
     def margin_support(self):
         return _triangular_mean(margins.AMPLITUDE_M * self.expressed_heat, 1)
 
-    def elevation(self):
-        return super().elevation() + self.margin_support()
+    def elevation(self, *, include_arc=True):
+        return super().elevation(include_arc=include_arc) + self.margin_support()
 
 
 def with_margins(world):

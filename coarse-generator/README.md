@@ -1,6 +1,7 @@
 # Coarse world
 
-Start with the [map rendering guide](../docs/rendering-maps.md) and [M18 initializer comparison](GEOGRAPHY.md).
+Start with the [map rendering guide](../docs/rendering-maps.md), [M19 arc and old belt review](REMNANTS.md)
+and [M18 initializer comparison](GEOGRAPHY.md).
 
 See [M16 and M17 surface experiments](DRAINAGE.md) for drainage, erosion and massif support, and the [traction review](../runs/m13/decision.md) for long-horizon motion.
 

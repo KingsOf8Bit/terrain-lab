@@ -271,8 +271,13 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
 class History:
     """Track incision into rock and removable sediment on surviving columns."""
 
-    def __init__(self, grid, datum, base, parameters=Parameters(), *, massifs=None):
+    def __init__(self, grid, datum, base, parameters=Parameters(), *, massifs=None,
+                 arc_build_time=None):
         self.massifs = massifs
+        self.volcanism = None
+        if arc_build_time is not None:
+            from .volcanism import Construction
+            self.volcanism = Construction(grid, arc_build_time)
         self.grid, self.datum, self.p = grid, datum, parameters
         self.base = base
         self.cut = np.zeros(grid.shape)
@@ -297,9 +302,12 @@ class History:
             values = a[keep]
             a.fill(0)
             a[target] = values
-        base = state.elevation()
+        base = state.elevation(include_arc=self.volcanism is None)
         if self.massifs:
             base += self.massifs.relief(state, base, self.datum)
+        if self.volcanism is not None:
+            self.volcanism.advance(state, motion.dt, trace["loss_cause"], keep, target)
+            base += self.volcanism.gross
         rise = np.zeros_like(base)
         rise[target] = base[target]-self.base[keep]
         self.base = base
@@ -335,6 +343,8 @@ class History:
             eroded, placed, row = evolve(self.grid, h, self.datum, d, state.seed_province,
                                          1/substeps, self.p)
             recycled = np.minimum(self.stock, eroded)
+            if self.volcanism is not None:
+                self.volcanism.erode(eroded-recycled)
             self.cut += eroded-recycled
             self.stock += placed-recycled
             self.erosion += eroded
@@ -369,6 +379,8 @@ class History:
             self.rows.append(row)
             previous = self.stock.sum()
             removed = carry_time = 0.
+        if self.volcanism is not None:
+            self.volcanism.finish()
         net = self.erosion-self.deposit
         self.rows[-substeps].update(
             net_cut_m=net[same].sum(), kept_pace=(same & (net >= rise)).sum(),
@@ -384,6 +396,7 @@ class History:
                     marine_before=getattr(self, "start_marine", empty.astype(bool)))
 
     def fields(self):
+        extra = self.volcanism.fields() if self.volcanism is not None else {}
         return dict(tectonic_m=self.base, cut_m=self.cut, sediment_m=self.stock,
                     erosion_m=getattr(self, "erosion", np.zeros_like(self.cut)),
-                    deposition_m=getattr(self, "deposit", np.zeros_like(self.cut)))
+                    deposition_m=getattr(self, "deposit", np.zeros_like(self.cut)), **extra)
