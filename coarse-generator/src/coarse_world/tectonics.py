@@ -135,7 +135,7 @@ class Config:
     face_relief: bool = False
 
 
-def partition(grid, seed):
+def partition(grid, seed, *, weighted=False):
     """Periodic Voronoi cells with spaced sites and a gentle coordinate warp."""
     sites, warp_x, warp_z = seed.spawn(3)
     rng = np.random.default_rng(sites)
@@ -145,23 +145,30 @@ def partition(grid, seed):
     wz = z + amplitude * np.tanh(periodic_noise(grid, warp_z, 550_000))
     distance = np.full(grid.shape, np.inf)
     plates = np.zeros(grid.shape, dtype=np.int16)
+    distances = []
     for plate in range(8):
         # Sample well-separated sites without forcing equal areas.
         candidates = np.flatnonzero(distance >= 0.4 * distance.max())
         row, col = divmod(rng.choice(candidates), grid.nx)
         dx, dz = grid.displacement(wx - wx[row, col], wz - wz[row, col])
         d2 = dx**2 + dz**2
+        if weighted:
+            distances.append(d2)
         closer = d2 < distance
         plates[closer] = plate
         distance[closer] = d2[closer]
+    if weighted:
+        from .origins import weighted_partition
+        return weighted_partition(distances, seed.spawn(1)[0])
     return plates
 
 
-def initialize(grid: Grid, seed: int, config=Config(), *, clustered=False, wider=False, processes=Processes()):
+def initialize(grid: Grid, seed: int, config=Config(), *, clustered=False, wider=False,
+               processes=Processes(), blocks=False, weighted_plates=False, labels=None):
     if min(grid.shape) < 4:
         raise ValueError("tectonics needs at least four cells per axis")
     sites, motion, cores, relief, ages, ridge, history = np.random.SeedSequence(seed).spawn(7)
-    plates = partition(grid, sites)
+    plates = partition(grid, sites, weighted=weighted_plates)
     directions = [(x, z) for x in (-1, 0, 1) for z in (-1, 0, 1) if x or z]
     velocity = np.random.default_rng(motion).permutation(directions)
 
@@ -171,7 +178,7 @@ def initialize(grid: Grid, seed: int, config=Config(), *, clustered=False, wider
     else:
         core = assemblies(grid, cores, config.assemblies, config.fragments,
                           hierarchy=config.layout == "hierarchy", clustered=clustered, wider=wider,
-                          varied=processes.varied_shapes)
+                          varied=processes.varied_shapes, blocks=blocks, labels=labels)
     detail = np.tanh(periodic_noise(grid, relief, 200_000))
     core = core + processes.core_offset
     continental = core > 0.15

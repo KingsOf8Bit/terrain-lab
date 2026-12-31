@@ -53,7 +53,10 @@ def run(args):
     opts = Processes(underthrust=True, distributed_rift=True, core_offset=args.offset,
                      mobile_axis=args.axis, evolving_supply=args.supply, tapered_rift=args.taper,
                      variable_capacity=args.capacity, varied_shapes=args.shapes)
-    state, drive = tectonics.initialize(grid, args.seed, cfg, processes=opts, clustered=args.cluster)
+    origins = {}
+    state, drive = tectonics.initialize(grid, args.seed, cfg, processes=opts, clustered=args.cluster,
+                                        blocks=args.blocks, weighted_plates=args.weighted_plates,
+                                        labels=origins)
     if args.margins:
         state = tectonics.with_margins(state)
         drive = replace(drive, passive_only=args.passive_only)
@@ -108,6 +111,8 @@ def run(args):
         if t in snapshots:
             e = surface.height if surface else state.elevation()
             layers = {k:v for k,v in vars(state).items() if k != "step"}
+            if not t:
+                layers.update(origins)
             if massifs:
                 rock = state.elevation()
                 layers["reference_m"] = rock
@@ -160,6 +165,10 @@ def main():
     parser.add_argument("--offset", type=float, default=.65)
     for flag in ("axis", "supply", "capacity", "shapes", "cluster", "taper"):
         parser.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--blocks", action="store_true",
+                        help="assemble shields, elongated terranes and fragment chains")
+    parser.add_argument("--weighted-plates", action="store_true",
+                        help="use unequal periodic power cells for the starting plates")
     parser.add_argument("--facets", action="store_true",
                         help="share water and sediment between adjacent downhill directions")
     parser.add_argument("--channel-cells", type=int, default=0,

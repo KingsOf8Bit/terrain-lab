@@ -1,8 +1,8 @@
 # Coarse world
 
-See [M16 drainage and surface experiments](DRAINAGE.md) for frozen routing, coupled histories and the map review.
+Start with the [map rendering guide](../docs/rendering-maps.md) and [M18 initializer comparison](GEOGRAPHY.md).
 
-See the [M13 map review](../runs/m13/decision.md) and [rendering guide](../docs/rendering-maps.md) for the long-horizon traction experiment and clean checkpoint images.
+See [M16 and M17 surface experiments](DRAINAGE.md) for drainage, erosion and massif support, and the [traction review](../runs/m13/decision.md) for long-horizon motion.
 
 See [the relative motion and coverage audit](SWEEP.md) for the current subduction update, fixed-datum comparisons and review maps.
 
