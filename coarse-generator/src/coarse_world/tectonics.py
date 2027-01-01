@@ -115,6 +115,7 @@ class Forcing:
     processes: Processes = Processes()
     ridge_quadrature: np.ndarray | None = None
     passive_only: bool = False
+    sampling_scale: float = 1.
 
     @property
     def physical_velocity(self):

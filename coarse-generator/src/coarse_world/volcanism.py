@@ -1,4 +1,4 @@
-"""Experimental oceanic arc construction on the surface history's carriers."""
+"""Experimental igneous construction on the surface history's carriers."""
 import numpy as np
 
 
@@ -25,7 +25,7 @@ class Construction:
     def stock(self):
         return self.gross - self.cut
 
-    def advance(self, state, dt, loss, keep, target):
+    def advance(self, state, dt, loss, keep, target, *, mainland=False):
         # Source coordinates for retirement, destination coordinates for
         # construction. Repairs and births do not copy a neighbour's stock.
         stock = self.stock
@@ -41,6 +41,8 @@ class Construction:
         self.row = dict(step=state.step, previous=stock.sum(), built=self.added.sum(),
                         retired=retired[1:].sum(), collision=retired[1], subducted=retired[2],
                         unsupported=retired[3], numerical=retired[4], eroded=0.)
+        if mainland:
+            self.row["continental_input"] = self.added[state.crust_type == 1].sum()
 
     def erode(self, bedrock):
         # Sediment cover has already been debited by the fluvial solver.

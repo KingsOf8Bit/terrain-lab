@@ -135,10 +135,11 @@ def relief(grid, state, forcing, x, z, nx, nz, down, up, arc):
     state.arc_m.fill(0)
     if not x.size:
         return
+    scale = forcing.sampling_scale
     shift = 0.
     if arcs is not None and arcs.retreat is not None:
         from .fronts import fit
-        nx, nz, shift = fit(grid, x, z, nx, nz, down, up, arcs.retreat[forcing.site_id[z, x]])
+        nx, nz, shift = fit(grid, x, z, nx, nz, down, up, arcs.retreat[forcing.site_id[z, x]], scale)
     trench = shift-settings.trench_offset
     state.trench_m[:] = -settings.trench_depth_m * _ribbon(
         grid, state, x, z, trench * nx, trench * nz,
@@ -149,22 +150,35 @@ def relief(grid, state, forcing, x, z, nx, nz, down, up, arc):
         state.belt_m[:] = settings.belt_height_m * _ribbon(
             grid, state, x[mixed], z[mixed], belt * nx[mixed],
             belt * nz[mixed], up[mixed], 1, settings.belt_width)
+        if arcs is not None and arcs.mainland:
+            # The existing transient belt remains tectonic support. Only
+            # external magma enters construction. Inherited pathways lie
+            # on the overriding continent inside the active belt.
+            zone = state.belt_m > 0
+            fabric = arcs.permeability[state.crust_id[zone] % zone.size]
+            envelope = state.belt_m[zone]/settings.belt_height_m
+            threshold, span = arcs.mainland_window
+            state.arc_m[zone] = 1750.*envelope**2*np.clip((fabric-threshold)/span, 0., 1.)**2
     if arc.any():
         supply = arcs.supply_m[forcing.site_id[z[arc], x[arc]]]
         front = np.broadcast_to(shift, x.shape)[arc]+arcs.offset
-        width = arcs.width if arcs.permeability is None else 3.8
+        width = arcs.width if arcs.permeability is None else 3.8*scale
         if arcs.permeability is not None:
             supply = np.minimum(5600., supply*1.65)
-        state.arc_m[:] = _ribbon(
+        oceanic = _ribbon(
             grid, state, x[arc], z[arc], front * nx[arc], front * nz[arc],
             up[arc], 0, width, supply)
         if arcs.permeability is not None:
             # Broader feeding zone, focused where inherited pathways permit.
             # Sample at the parcel birth site so favourable patches move
             # with the upper plate and gaps remain across repeated updates.
-            zone = state.arc_m > 0
+            zone = oceanic > 0
             fabric = arcs.permeability[state.crust_id[zone] % zone.size]
-            state.arc_m[zone] *= np.clip(.5+1.4*fabric, 0., 1.)
+            oceanic[zone] *= np.clip(.5+1.4*fabric, 0., 1.)
+        if arcs.bank_spread:
+            from .provinces import bank_spread
+            oceanic = bank_spread(oceanic, state)
+        state.arc_m[:] += oceanic
 
 
 def active_faces(grid, state, forcing):

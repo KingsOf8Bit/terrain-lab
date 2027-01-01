@@ -29,6 +29,10 @@ class Parameters:
     channel_cells: int = 0
     valley_width: bool = False
     shelf_settling: bool = False
+    folds: bool = False
+    subsidence: bool = False
+    platform_trap: bool = False
+    graded_reserve: bool = False
 
     @classmethod
     def suspended(cls):
@@ -156,7 +160,8 @@ def _settle_by_area(space, group, trapped):
     return out
 
 
-def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, details=None):
+def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *,
+           details=None, exposure=None, accommodation=None):
     """Return gross entrainment, deposition and cell-metre ledger for one step."""
     h = height.ravel().astype(float)
     d = {k: a.ravel() for k, a in drainage.items()}
@@ -167,6 +172,8 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     distance = np.where((z != z[r]) & (x != x[r]), np.sqrt(2.), 1.)
     factor = np.select([province == CORE, province == INHERITED],
                        [p.core_factor, p.inherited_factor], default=1.)
+    if exposure is not None:
+        factor *= exposure
     k = p.erodibility * factor.ravel()
     k[depth > 0] = 0
     water = np.where(sea, datum, np.where(depth > 0, h+depth, -np.inf))
@@ -273,6 +280,22 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     delivery = np.where(sea, load, 0).reshape(grid.shape)
     plume = _plume(delivery, drainage["marine"], p.plume_steps)
     marine = np.minimum(plume.ravel()*p.mouth_trap, np.maximum(0, datum+p.bar_height_m-bed))
+    if p.platform_trap:
+        # Load from actual river mouths. Preserve room in subsiding water
+        # even under sustained supply. Keep shallow shoals and deep channels.
+        reserve = np.clip(accommodation/100., 0., 1.)
+        # Compare the constant cutoff with a reserve that increases
+        # continuously with deflection (85 m at 250 m of sag).
+        depth_limit = 85.
+        if p.graded_reserve:
+            sag = accommodation.ravel()
+            depth_limit = 45.+80.*sag/(250.+sag)
+        room = np.maximum(0., datum-bed-depth_limit)
+        marine = marine*(1-reserve.ravel())+np.minimum(marine,room)*reserve.ravel()
+        available = plume.ravel()-marine
+        trap = reserve.ravel()*np.clip((bed-datum+550.)/300., 0., 1.)
+        extra = np.minimum(np.maximum(0., room-marine), .75*trap*available)
+        marine += extra
     deposit += marine
     offshore = delivery.sum()-marine.sum()
     if p.shelf_settling:
@@ -282,6 +305,9 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
         offshore -= shelf.sum()
         if details is not None:
             details["shelf"] = shelf.ravel()
+    if details is not None and p.platform_trap:
+        details.update(graph=drainage, channel_erosion=erosion.copy(), outgoing=load.copy(),
+                       plume=plume.ravel(), capture=extra)
     creep = 0.
     if p.diffusivity:
         removed, added = _creep(np.maximum(h, water).reshape(grid.shape),
@@ -299,6 +325,8 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     budget = dict(mobilized=erosion.sum(), deposited=deposit.sum(), reaches=reaches,
                   lakes=trapped.sum(), mouths=marine.sum(), offshore=offshore,
                   unresolved=unresolved, residual=residual, creep=creep)
+    if p.platform_trap:
+        budget["platform_capture"] = extra.sum()
     if p.shelf_settling:
         budget["shelf"] = shelf.sum()
     return erosion.reshape(grid.shape), deposit.reshape(grid.shape), budget
@@ -309,6 +337,10 @@ class History:
 
     def __init__(self, grid, datum, base, parameters=Parameters(), *, massifs=None,
                  arc_build_time=None):
+        from .provinces import Structure
+        if parameters.platform_trap and not parameters.subsidence:
+            raise ValueError("platform trapping needs subsidence")
+        self.structure = Structure(grid, parameters.folds, parameters.subsidence)
         self.massifs = massifs
         self.volcanism = None
         if arc_build_time is not None:
@@ -342,8 +374,12 @@ class History:
         if self.massifs:
             base += self.massifs.relief(state, base, self.datum)
         if self.volcanism is not None:
-            self.volcanism.advance(state, motion.dt, trace["loss_cause"], keep, target)
+            self.volcanism.advance(state, motion.dt, trace["loss_cause"], keep, target,
+                                   mainland=motion.arcs is not None and motion.arcs.mainland)
             base += self.volcanism.gross
+        sag = self.structure.advance(old, state, motion, trace, keep, target)
+        if sag is not None:
+            base -= sag
         rise = np.zeros_like(base)
         rise[target] = base[target]-self.base[keep]
         self.base = base
@@ -354,7 +390,7 @@ class History:
                 a[target] = values
         return removed, rise
 
-    def advance(self, old, state, motion, trace, substeps):
+    def advance(self, old, state, motion, trace, substeps, *, details=None):
         start = perf_counter()
         previous = self.stock.sum()
         removed, rise = self._carry(old, state, motion, trace)
@@ -376,8 +412,13 @@ class History:
             self.mean_mouth += np.where(d["marine"], d["runoff"], 0)/substeps
             self.mean_overflow += d["overflow"]/substeps
             routed = perf_counter()
+            options = {} if details is None else {"details": details}
+            if self.p.folds:
+                options["exposure"] = self.structure.exposure(self.cut, self.stock, self.volcanism)
+            if self.p.platform_trap:
+                options["accommodation"] = self.structure.fields["subsidence_m"]
             eroded, placed, row = evolve(self.grid, h, self.datum, d, state.seed_province,
-                                         1/substeps, self.p)
+                                         1/substeps, self.p, **options)
             recycled = np.minimum(self.stock, eroded)
             if self.volcanism is not None:
                 self.volcanism.erode(eroded-recycled)
@@ -433,6 +474,10 @@ class History:
 
     def fields(self):
         extra = self.volcanism.fields() if self.volcanism is not None else {}
+        extra.update(self.structure.fields)
+        resistance = self.structure.exposure(self.cut, self.stock, self.volcanism)
+        if resistance is not None:
+            extra["erodibility_ratio"] = resistance
         return dict(tectonic_m=self.base, cut_m=self.cut, sediment_m=self.stock,
                     erosion_m=getattr(self, "erosion", np.zeros_like(self.cut)),
                     deposition_m=getattr(self, "deposit", np.zeros_like(self.cut)), **extra)

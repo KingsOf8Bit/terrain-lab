@@ -13,6 +13,9 @@ class OceanArcs:
     width: float = 2.4
     retreat: np.ndarray | None = None
     permeability: np.ndarray | None = None
+    mainland: bool = False
+    mainland_window: tuple[float, float] = (.15, 1.2)
+    bank_spread: bool = False
 
 
 def arc_forcing(grid, state, count, seed):

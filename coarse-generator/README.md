@@ -1,6 +1,8 @@
 # Coarse world
 
-Start with the [map rendering guide](../docs/rendering-maps.md), [M19 arc and old belt review](REMNANTS.md)
+Start with the [map rendering guide](../docs/rendering-maps.md) and the [M22 decision memo](PROVINCES.md).
+Earlier comparisons cover [M21 interiors](INLAND.md), [M20 coasts](COASTS.md),
+[M19 arcs and old belts](REMNANTS.md)
 and [M18 initializer comparison](GEOGRAPHY.md).
 
 See [M16 and M17 surface experiments](DRAINAGE.md) for drainage, erosion and massif support, and the [traction review](../runs/m13/decision.md) for long-horizon motion.

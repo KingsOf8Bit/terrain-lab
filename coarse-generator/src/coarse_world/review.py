@@ -7,9 +7,8 @@ from time import perf_counter
 
 import numpy as np
 
-from . import epochs, margins, tectonics
+from . import epochs, margins, resolution, tectonics
 from .export import write_fields, write_metadata
-from .grid import Grid
 from .horizon import ledger, write_rows
 from .resistance import respond
 from .shortening import Processes
@@ -43,15 +42,19 @@ def account(old, state, trace, b, initial, deleted):
 
 def run(args):
     start = perf_counter()
-    grid = Grid(args.nx, args.nz)
+    grid, native, scale = resolution.grids(args.nx, args.nz, args.fixed_extent)
+    schedule = resolution.schedule(args, grid, scale) if args.motion_history else None
     folder = args.out
     folder.mkdir(parents=True)
-    cfg = tectonics.Config(subduction=Subduction(), ocean_arcs=True, reorganize=True)
+    subduction = Subduction(trench_offset=3*scale, trench_width=1.5*scale,
+                            belt_offset=10*scale, belt_width=4*scale)
+    cfg = tectonics.Config(subduction=subduction, ocean_arcs=True, reorganize=True)
     # M12 footprint comparison datum, fixed before any variants run.
     reference, _ = tectonics.initialize(grid, args.seed, cfg)
     level = float(np.quantile(reference.elevation(), .70))
-    opts = Processes(underthrust=True, distributed_rift=True, core_offset=args.offset,
-                     mobile_axis=args.axis, evolving_supply=args.supply, tapered_rift=args.taper,
+    opts = Processes(shortening_sigma=8*scale, underthrust=True, distributed_rift=True,
+                     core_offset=args.offset, mobile_axis=args.axis, evolving_supply=args.supply,
+                     tapered_rift=args.taper,
                      variable_capacity=args.capacity, varied_shapes=args.shapes)
     origins = {}
     state, drive = tectonics.initialize(grid, args.seed, cfg, processes=opts, clustered=args.cluster,
@@ -61,12 +64,15 @@ def run(args):
         from .fronts import configure
         drive = replace(drive, arcs=configure(grid, drive.arcs, args.seed,
                                               args.curved_fronts, args.arc_centres, args.setback))
+    if args.mainland_arcs or args.bank_spread:
+        drive = replace(drive, arcs=replace(drive.arcs, mainland=args.mainland_arcs,
+                                             bank_spread=args.bank_spread))
     if args.margins:
         state = tectonics.with_margins(state)
         drive = replace(drive, passive_only=args.passive_only)
     snapshots = sorted(t for t in {0, 1, 4, 8, 12, 24, 96, args.steps} if t <= args.steps)
     hist = dict(settings=asdict(cfg), options=asdict(opts), args=vars(args), datum=level,
-                events=[], pitch=grid.cell_blocks, turn=24, dt=1, snapshots=snapshots)
+                events=[], pitch=native.cell_blocks, scale=scale, turn=24, dt=1, snapshots=snapshots)
     if args.basement:
         from . import basement
         basement_params = basement.Parameters(
@@ -78,6 +84,10 @@ def run(args):
         from .massifs import Massifs, Parameters
         massifs = Massifs(grid, args.seed, Parameters(strength=args.massifs))
         hist["massif_model"] = asdict(massifs.p)
+    if scale != 1:
+        state, drive = resolution.refine(native, scale, state, drive, origins, massifs)
+        grid = native
+    channels = round(args.channel_cells*scale**2)
     surface = None
     if args.surface or args.drainage:
         from . import drainage, fluvial
@@ -86,8 +96,12 @@ def run(args):
             params = fluvial.Parameters.suspended() if args.suspended else fluvial.Parameters()
             if args.creep:
                 params = replace(params, diffusivity=54_000.)
-            params = replace(params, area_settling=args.area_settling,
-                             facets=args.facets, channel_cells=args.channel_cells,
+            params = replace(params, plume_steps=round(params.plume_steps*scale**2),
+                             major_cells=round(params.major_cells*scale**2),
+                             folds=args.folds, subsidence=args.subsidence,
+                             platform_trap=bool(args.platform_trap), graded_reserve=args.platform_trap=="graded",
+                             area_settling=args.area_settling,
+                             facets=args.facets, channel_cells=channels,
                              valley_width=args.valley_width, shelf_settling=args.shelf_settling)
             surface = fluvial.History(grid, level, state.elevation(), params, massifs=massifs,
                                       arc_build_time=args.arc_build_time)
@@ -110,12 +124,19 @@ def run(args):
             deleted = account(old, state, tr, b, initial, deleted)
             # Advect damage by the actual motion. Preserve the external
             # compass schedule (including its own endogenous daughters).
-            drive = epochs.reorganize(grid, old, state, drive, args.seed, hist["events"], 24,
-                                      realized=motion.velocity_xz, sustained=args.traction)
+            if schedule is None:
+                drive = epochs.reorganize(grid, old, state, drive, args.seed, hist["events"], 24,
+                                          realized=motion.velocity_xz, sustained=args.traction)
             rows.append(b)
-        motion = respond(grid, state, drive, args.drag, args.rate)
+        if schedule is None:
+            motion = respond(grid, state, drive, args.drag/scale, args.rate*scale)
+            command = drive.velocity_xz
+        else:
+            velocities, shifts = schedule
+            command = velocities[t]
+            motion = replace(drive, velocity_xz=shifts[t], command_xz=command)
         epochs.record(hist, state, motion.velocity_xz)
-        hist["states"][-1]["drive"] = drive.velocity_xz.tolist()
+        hist["states"][-1]["drive"] = command.tolist()
         tectonic_s += perf_counter()-start_step
         if t and surface:
             surface.advance(old, state, applied, tr, args.surface_substeps)
@@ -142,7 +163,7 @@ def run(args):
                 before = perf_counter()
                 seeds = drainage.ocean_seed(surface.base if surface else e, level)
                 layers.update(drainage.route(e, level, seeds, facets=args.facets,
-                                             channel_cells=args.channel_cells))
+                                             channel_cells=channels))
                 if surface and t:
                     layers.update(surface.interval_fields())
                 diagnostic_s += perf_counter()-before
@@ -176,6 +197,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--nx", type=int, default=512)
     parser.add_argument("--nz", type=int, default=512)
+    parser.add_argument("--fixed-extent", action="store_true",
+                        help="keep 1,335,840 blocks across x and sample the 512-wide start")
+    parser.add_argument("--motion-history", type=Path,
+                        help="replay translations from a split-free reference history.json")
     parser.add_argument("--steps", type=int, default=192)
     parser.add_argument("--drag", type=float, default=.06)
     parser.add_argument("--rate", type=float, default=1.)
@@ -211,6 +236,12 @@ def main():
                         help="use the offshore variant of the curved fronts")
     parser.add_argument("--arc-centres", type=float, nargs="?", const=.28, metavar="THRESHOLD",
                         help="concentrate oceanic construction on receptive crust")
+    parser.add_argument("--mainland-arcs", action="store_true", help="build continental volcanic centres")
+    parser.add_argument("--bank-spread", action="store_true", help="spread steep oceanic emplacement targets")
+    parser.add_argument("--folds", action="store_true", help="carry folded layers with shortened crust")
+    parser.add_argument("--subsidence", action="store_true", help="allow margin and foreland flexure")
+    parser.add_argument("--platform-trap", nargs="?", const="fixed", choices=("fixed","graded"),
+                        help="reserve water depth and capture plume sediment in subsiding water")
     parser.add_argument("--shelf-settling", action="store_true",
                         help="allow offshore sediment to settle on submerged platforms")
     parser.add_argument("--suspended", action="store_true",
@@ -226,6 +257,14 @@ def main():
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
+    if (args.folds or args.subsidence) and not args.surface:
+        parser.error("--folds and --subsidence require --surface")
+    if args.platform_trap and not args.subsidence:
+        parser.error("--platform-trap requires --subsidence")
+    if args.mainland_arcs and args.arc_centres is None:
+        parser.error("--mainland-arcs requires --arc-centres")
+    if args.bank_spread and args.arc_build_time is None:
+        parser.error("--bank-spread requires --arc-build-time")
     if args.shelf_settling and not args.surface:
         parser.error("--shelf-settling requires --surface")
     if args.arc_centres is not None and (args.arc_build_time is None or not np.isfinite(args.arc_centres)):

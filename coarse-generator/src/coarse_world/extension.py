@@ -13,10 +13,10 @@ BREAK_STRAIN = np.log(2.0)
 BREAK_THICKNESS_M = 20_000
 
 
-def _box(field):
-    """Sum a symmetric 7 by 7 stencil including both wrapped joins."""
+def _box(field, radius=3):
+    """Sum a symmetric box (7 by 7 at reference pitch) including both wrapped joins."""
     for axis in (0, 1):
-        field = sum(np.roll(field, offset, axis) for offset in range(-3, 4))
+        field = sum(np.roll(field, offset, axis) for offset in range(-radius, radius+1))
     return field
 
 
@@ -39,7 +39,8 @@ def fill_openings(grid, old, new, forcing, gap):
         assign_floor(grid, old, new, forcing, ocean & ~breakup)
     z, x = np.where(ocean)
     new.crust_type[ocean] = 0
-    elapsed = int(new.step * forcing.dt)
+    scale = forcing.sampling_scale
+    elapsed = int(new.step * forcing.dt * scale)
     if forcing.processes.evolving_supply:
         # Evaluate the supply at this site. Avoid locking the noise phase
         # to a plate translating by exactly (+1,-1) cells per time unit.
@@ -60,14 +61,18 @@ def fill_openings(grid, old, new, forcing, gap):
     # Every request includes at least its own prior continental column.
     def tapered(a):
         # A seven-sample box has variance four along each axis.
-        return gaussian_filter(a, 2., mode="wrap", truncate=3.)
+        return gaussian_filter(a, 2.*scale, mode="wrap", truncate=3.)
 
     def broad(a):
-        return gaussian_filter(a, 9., mode="wrap", truncate=3.)
+        return gaussian_filter(a, 9.*scale, mode="wrap", truncate=3.)
 
     # Diffuse strain only until localization. Compute all demands against
     # the same donor pool, including where the two footprints overlap.
-    local = tapered if forcing.processes.tapered_rift else _box
+    def local(a):
+        if forcing.processes.tapered_rift:
+            return tapered(a)
+        return _box(a, round(3*scale))
+
     young = split & (old.extension < .18) & forcing.processes.distributed_rift
     groups = []
     demand = np.zeros_like(old.thickness_m)
