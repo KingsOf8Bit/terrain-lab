@@ -92,6 +92,10 @@ def fill_openings(grid, old, new, forcing, gap):
                          margin_heat=old.margin_heat/stretch, expressed_heat=old.expressed_heat/stretch)
         tracked += HEAT_FIELDS
 
+    if hasattr(old, "basement_m"):
+        # Average exposed composition like strain, never add it to mass.
+        tracked += ("basement_m",)
+
     # New sample IDs represent stretched existing rock. Its age and material
     # label come from the previous local parcel, not a new ridge birth.
     new.plate_id[split] = old.plate_id[split]

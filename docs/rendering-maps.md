@@ -1,48 +1,41 @@
-# Render a terrain map
+# Render a coarse world
 
-Start each block in `terrain-lab/`. Install uv and use the project's Python 3.14 environment. Initial setup needs access to the locked packages.
-
-```bash
-cd coarse-generator
-uv sync --locked
-```
-
-## Generate and render a new world
-
-Use the **traction** configuration selected for M13 map review. Choose a fresh output directory for each simulation. The command refuses to overwrite a run.
+Run from `coarse-generator/` with uv. This makes a clean 512 × 512 map
+using the M20 review preset and the experimental M21 platform basement.
 
 ```bash
-cd coarse-generator
-uv run --no-sync python -m coarse_world.review --seed 2042 --traction --out ../runs/world-2042
+seed=2026
+out="../runs/world-$seed"
+uv run --locked python -m coarse_world.review --seed "$seed" --traction \
+  --blocks --weighted-plates \
+  --drainage --surface --suspended --creep \
+  --facets --channel-cells 50 --valley-width --massifs 0.5 \
+  --arc-build-time 6 --setback --arc-centres 0.16 \
+  --basement platform \
+  --out "$out"
 ```
 
-This writes `t192.png`, numerical checkpoints `t0.npz`, `t1.npz`, `t4.npz`, `t8.npz`, `t12.npz`, `t24.npz`, `t96.npz` and `t192.npz`, plus `metadata.json`, `config.json`, `history.json` and `budget.csv`. Change both occurrences of 2042 for a different seed and folder.
+Open **`../runs/world-2026/t192.png`**. The same directory holds
+`config.json`, material ledgers and numerical checkpoints at steps 0, 1,
+4, 8, 12, 24, 96 and 192 (`t0.npz` through `t192.npz`). Change `seed`
+for another world. Choose a fresh `out` for each run.
 
-The default grid is 512 × 512 with 2,609.0625 blocks per cell. Each axis wraps. The review runner sets one datum from the initial unexpanded reference world's 70th percentile, then uses it for the entire expanded world. The final land fraction varies. The numerical source is `elevation_m` in metres, indexed by z then x.
+- **M20 control** — Remove the `--basement platform` line and change `out`.
+  The other M21 experiments use `--basement local` or `--basement regional`.
+- **Defaults** — Traction is on. Block crust, weighted plates, the mild
+  surface and drainage settings, persistent arcs and all M20–M21 experiments
+  are opt-in. Passive margins and shelf settling stay off here.
+- **Arc experiments** — Six-step construction requires `--surface`.
+  Setback moves the trench and front together. Centres concentrate
+  volcanic construction on receptive crust.
 
-## Render an existing review checkpoint
-
-The renderer reads the run's `metadata.json` and one NPZ. It needs no tectonic replay. These examples use the saved M13 run. Substitute `../runs/world-2042` for the input directory to use the example above.
+## Render a different wrap cut without replay
 
 ```bash
-cd coarse-generator
-uv run --no-sync python -m coarse_world.map_png ../runs/m13/traction/2026 --step 192 --out ../runs/m13/check-2026.png
-uv run --no-sync python -m coarse_world.map_png ../runs/m13/traction/2026 --step 96 --cut-x 256 --cut-z 128 --out ../runs/m13/check-2026-t96-shifted.png
+run=../runs/world-2026
+uv run --locked python -m coarse_world.map_png "$run" \
+  --step 96 --cut-x 128 --cut-z -64 --out "$run/t96-cut.png"
 ```
 
-Omitting `--step` selects the final checkpoint. Use a saved step. The default top-left cell is x=0, z=0. The two cut options change which cell appears there. They wrap pixels without changing any data. Each output is a single RGB terrain image at native resolution. Water and land use a common palette from 6,000 m below to 6,000 m above the fixed datum. More extreme heights saturate only in the PNG.
-
-**Simulation settings** include `--seed`, `--steps`, `--nx`, `--nz`, `--traction` and the experimental process flags on `review`. Width and height change extent at equal spacing. The review runner defaults to `--traction` for sustained pulls when evaluating plate damage. Use `--no-traction` only to replay the instantaneous motion trial. The standard `coarse-world` defaults remain separate.
-
-**Rendering settings** on `map_png` select the checkpoint, cut and PNG path only. A new PNG replaces an existing file at that path. Older experiments with different metadata or checkpoint names need their own datum and field selection.
-
-## Small rectangular smoke test
-
-```bash
-cd coarse-generator
-uv run --no-sync python -m coarse_world.review --seed 2026 --traction --nx 128 --nz 96 --steps 24 --out ../runs/review-smoke
-uv run --no-sync python -m coarse_world.map_png ../runs/review-smoke --step 24 --out ../runs/review-smoke/check.png
-cmp ../runs/review-smoke/t24.png ../runs/review-smoke/check.png
-```
-
-Both files should be 128 × 96. A successful comparison prints nothing.
+Use your saved run folder. The new top-left cell is (x = 128, z = −64)
+with periodic indexing. Omit `--step` for the final map.

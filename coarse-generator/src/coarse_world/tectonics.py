@@ -331,6 +331,8 @@ def advance(grid: Grid, old: World, forcing: Forcing, trace=None):
         for field in margins.HEAT_FIELDS:
             getattr(new, field).fill(0)
         new.last_rupture.fill(0)
+    if hasattr(new, "basement_m"):
+        new.basement_m.fill(0)
     new.rift_damage.fill(0)
     closing, opening, contact = contacts(
         grid, old, forcing, dst, lost, gap, best, count)
@@ -375,6 +377,9 @@ def advance(grid: Grid, old: World, forcing: Forcing, trace=None):
         for field in (*margins.HEAT_FIELDS, "last_rupture"):
             getattr(new, field)[targets] = getattr(old, field)[survivors]
         new.last_rupture[split & (new.margin_heat > 0)] = -1
+    if hasattr(new, "basement_m"):
+        new.basement_m[targets] = old.basement_m[survivors]
+        new.basement_m[repair] = old.basement_m[repair]
     repair_volume = float(new.thickness_m[repair].sum())
 
     # Only a second continental arrival can displace a continental parcel.

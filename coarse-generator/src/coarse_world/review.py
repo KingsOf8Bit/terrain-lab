@@ -67,6 +67,12 @@ def run(args):
     snapshots = sorted(t for t in {0, 1, 4, 8, 12, 24, 96, args.steps} if t <= args.steps)
     hist = dict(settings=asdict(cfg), options=asdict(opts), args=vars(args), datum=level,
                 events=[], pitch=grid.cell_blocks, turn=24, dt=1, snapshots=snapshots)
+    if args.basement:
+        from . import basement
+        basement_params = basement.Parameters(
+            regional=args.basement!="local", platform_m=220. if args.basement=="platform" else -320.)
+        state = basement.initialize(grid, state, args.seed, basement_params)
+        hist["basement_model"] = asdict(basement_params)
     massifs = None
     if args.massifs:
         from .massifs import Massifs, Parameters
@@ -146,6 +152,8 @@ def run(args):
                                                   "stretched", "repair", "collision_load_m")})
             if args.margins:
                 layers["margin_support_m"] = state.margin_support()
+            if args.basement:
+                layers["basement_support_m"] = state.basement_support()
             file = folder/f"t{t}.npz"
             write_fields(file, e, level, **layers)
             with np.load(file) as data:
@@ -186,6 +194,8 @@ def main():
                         help="spread stream power over a cell-scale valley footprint")
     parser.add_argument("--massifs", nargs="?", type=float, default=0., const=1., metavar="FRACTION",
                         help="redistribute highland shortening support (0 to 1, flag alone uses 1)")
+    parser.add_argument("--basement", nargs="?", const="local", choices=("local","regional","platform"),
+                        help="carry inherited shield and basin buoyancy on continental crust")
     parser.add_argument("--margins", action="store_true",
                         help="enable experimental cooling of stretched continental margins")
     parser.add_argument("--drainage", action="store_true",
