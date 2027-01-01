@@ -57,6 +57,10 @@ def run(args):
     state, drive = tectonics.initialize(grid, args.seed, cfg, processes=opts, clustered=args.cluster,
                                         blocks=args.blocks, weighted_plates=args.weighted_plates,
                                         labels=origins)
+    if args.curved_fronts or args.setback or args.arc_centres is not None:
+        from .fronts import configure
+        drive = replace(drive, arcs=configure(grid, drive.arcs, args.seed,
+                                              args.curved_fronts, args.arc_centres, args.setback))
     if args.margins:
         state = tectonics.with_margins(state)
         drive = replace(drive, passive_only=args.passive_only)
@@ -78,7 +82,7 @@ def run(args):
                 params = replace(params, diffusivity=54_000.)
             params = replace(params, area_settling=args.area_settling,
                              facets=args.facets, channel_cells=args.channel_cells,
-                             valley_width=args.valley_width)
+                             valley_width=args.valley_width, shelf_settling=args.shelf_settling)
             surface = fluvial.History(grid, level, state.elevation(), params, massifs=massifs,
                                       arc_build_time=args.arc_build_time)
             hist["surface_model"] = asdict(surface.p)
@@ -190,6 +194,15 @@ def main():
                         help="evolve erosion and sediment with internal runoff routing")
     parser.add_argument("--arc-build-time", type=float, metavar="STEPS",
                         help="replace transient ocean arcs with construction over this e-folding time")
+    fronts = parser.add_mutually_exclusive_group()
+    fronts.add_argument("--curved-fronts", action="store_true",
+                        help="fit and displace trench and volcanic front together")
+    fronts.add_argument("--setback", action="store_true",
+                        help="use the offshore variant of the curved fronts")
+    parser.add_argument("--arc-centres", type=float, nargs="?", const=.28, metavar="THRESHOLD",
+                        help="concentrate oceanic construction on receptive crust")
+    parser.add_argument("--shelf-settling", action="store_true",
+                        help="allow offshore sediment to settle on submerged platforms")
     parser.add_argument("--suspended", action="store_true",
                         help="couple local erosion and settling with longer transport")
     parser.add_argument("--area-settling", action="store_true",
@@ -203,6 +216,10 @@ def main():
     parser.add_argument("--traction", action=argparse.BooleanOptionalAction, default=True,
                         help="use sustained drive for damage while advecting by actual motion")
     args = parser.parse_args()
+    if args.shelf_settling and not args.surface:
+        parser.error("--shelf-settling requires --surface")
+    if args.arc_centres is not None and (args.arc_build_time is None or not np.isfinite(args.arc_centres)):
+        parser.error("--arc-centres requires a finite threshold and --arc-build-time")
     if args.arc_build_time is not None:
         if not args.surface or not np.isfinite(args.arc_build_time) or args.arc_build_time <= 0:
             parser.error("--arc-build-time requires --surface and a finite positive time")

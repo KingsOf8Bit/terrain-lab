@@ -11,6 +11,8 @@ class OceanArcs:
     supply_m: np.ndarray  # indexed by fixed site_id, independent of export cuts
     offset: float = 10
     width: float = 2.4
+    retreat: np.ndarray | None = None
+    permeability: np.ndarray | None = None
 
 
 def arc_forcing(grid, state, count, seed):

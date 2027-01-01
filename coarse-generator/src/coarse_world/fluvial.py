@@ -28,6 +28,7 @@ class Parameters:
     facets: bool = False
     channel_cells: int = 0
     valley_width: bool = False
+    shelf_settling: bool = False
 
     @classmethod
     def suspended(cls):
@@ -94,6 +95,32 @@ def _plume(flux, marine, steps):
                 change += np.roll(transfer, dx, axis) - transfer
         flux = flux + change
     return flux
+
+
+def _shelf(flux, wet, depth):
+    """Second settling opportunity for suspended export in shallow water.
+
+    A lazy random walk exchanges one fifth per wet face. Reflect at land
+    and let excess leave the represented sediment field after 36 moves.
+    """
+    neighbors = [(axis, step) for axis in (0, 1) for step in (-1, 1)]
+    count = sum(np.roll(wet, step, axis).astype(float) for axis, step in neighbors)
+    stay = 5.-count
+    deposit = np.zeros_like(flux)
+    room = np.maximum(0., depth-60.)
+    for _ in range(6):
+        for _ in range(6):
+            total = flux*stay
+            for axis, step in neighbors:
+                total += np.roll(flux, step, axis)
+            flux = np.where(wet, .2*total, 0.)
+        # Declining capture on the continental slope. Leave accommodation
+        # above the deposit for the ordinary mouth and coastal processes.
+        trap = .25*np.clip((1400.-depth+deposit)/800., 0., 1.)
+        take = np.minimum(room-deposit, flux*trap)
+        deposit += take
+        flux -= take
+    return deposit
 
 
 def _creep(head, submerged, rate):
@@ -248,6 +275,13 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     marine = np.minimum(plume.ravel()*p.mouth_trap, np.maximum(0, datum+p.bar_height_m-bed))
     deposit += marine
     offshore = delivery.sum()-marine.sum()
+    if p.shelf_settling:
+        shelf = _shelf(plume-marine.reshape(grid.shape), drainage["marine"],
+                       (datum-bed-marine).reshape(grid.shape))
+        deposit += shelf.ravel()
+        offshore -= shelf.sum()
+        if details is not None:
+            details["shelf"] = shelf.ravel()
     creep = 0.
     if p.diffusivity:
         removed, added = _creep(np.maximum(h, water).reshape(grid.shape),
@@ -265,6 +299,8 @@ def evolve(grid, height, datum, drainage, province, dt, p=Parameters(), *, detai
     budget = dict(mobilized=erosion.sum(), deposited=deposit.sum(), reaches=reaches,
                   lakes=trapped.sum(), mouths=marine.sum(), offshore=offshore,
                   unresolved=unresolved, residual=residual, creep=creep)
+    if p.shelf_settling:
+        budget["shelf"] = shelf.sum()
     return erosion.reshape(grid.shape), deposit.reshape(grid.shape), budget
 
 
